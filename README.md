@@ -15,6 +15,7 @@ Notificación Sabadell ──► MacroDroid (Android) ──► Supabase (base d
 - **Compensaciones**: si un amigo te devuelve por Bizum su parte de una cena, márcalo como *Compensación → Fiesta*: no cuenta como ingreso y reduce ese gasto.
 - **Reglas automáticas**: EJ: «si el concepto contiene MERCADONA → Comida».
 - **Patrimonio**: cuentas, efectivo e inversiones con su rentabilidad. Objetivos: superar la inflación y balance ≥ 0 (de momento).
+- **Cartera**: dos apartados. *Acciones (Revolut)*: compras y ventas, el dinero sale del efectivo de Revolut. *Fondo (MyInvestor)*: aportaciones al iShares Developed World Index Fund (IE000ZYRH0Q7) desde el Sabadell, con su valor liquidativo. Para las acciones: Calcula comisiones, precio medio, tiempo transcurrido, rentabilidades estimadas (−90 % … +200 %), el resultado de cada venta (FIFO, como Hacienda) y el total de todas tus acciones.
 - **Salud financiera** (0–100): ahorro, colchón de emergencia (hay que poner myinvestor y alguna manera revolut para poder llevar a cabo un seguimiento de mis inversiones desde la misma app), inversión, presupuestos e ingresos propios, con recomendaciones.
 - Exportar a CSV, modo oscuro y se puede instalar como app.
 
@@ -112,3 +113,15 @@ supabase/01_esquema.sql  tablas, seguridad y lector de notificaciones
 - Cada tabla tiene reglas (RLS): solo tu usuario puede ver o modificar tus datos.
 - La clave pública de `config.js` puede estar en GitHub sin problema: por sí sola no da acceso a tus datos.
 - El **token** de MacroDroid solo permite *añadir* movimientos. Si se filtra, cámbialo en Ajustes → *Cambiar token*.
+
+## Aportación mensual al fondo (MyInvestor)
+
+Cada mes la base de datos apunta sola la aportación al fondo (por defecto 50 € el día 25, editable en Cartera → Fondo) con el último
+valor liquidativo conocido, y la descuenta del Sabadell. Lo hace la función `aportaciones_mensuales()`, que `pg_cron` ejecuta cada día.
+
+## Precios de las acciones (Finnhub)
+
+La Edge Function `supabase/functions/actualizar-precios` consulta en Finnhub (plan gratuito, acciones de EE. UU.) el precio de las
+acciones que tienes, lo pasa a euros con el cambio del BCE (frankfurter.dev) y lo guarda. `pg_cron` la llama cada día laborable a las
+22:15 UTC, y en Cartera hay un botón «Actualizar precios». Cada precio queda en `precios_historial`, de donde salen los gráficos.
+La clave de Finnhub se guarda como secreto `FINNHUB_KEY` en Supabase (Edge Functions → Secrets), nunca en el código.

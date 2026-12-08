@@ -4,6 +4,7 @@
 // La librería de Supabase va incluida en el repositorio (vendor/), con versión fija
 const { createClient } = window.supabase;
 import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
+import { calcularCartera, VARIACIONES, escenario, simularPrecio } from './cartera.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -21,6 +22,12 @@ const state = {
   movimientos: [],
   cuentas: [],
   inversiones: [],
+  operaciones: [],
+  cotizaciones: [],
+  historial: [],
+  cartera: null,
+  fondo: null,
+  subCartera: 'acciones',
   reglas: [],
   vista: 'resumen',
   mes: claveMes(hoy),
@@ -43,6 +50,19 @@ function clamp(x, a = 0, b = 1) { return Math.max(a, Math.min(b, x)); }
 function fechaLarga(d) { return new Date(d).toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' }); }
 function aLocalInput(d) { d = new Date(d); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; }
 function cat(id) { return state.categorias.find(c => c.id === id); }
+const fmtAcc = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 6 });
+const fmtPrecio = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR', minimumFractionDigits: 2, maximumFractionDigits: 4 });
+function pct1(n) { return isFinite(n) ? `${(n * 100).toLocaleString('es-ES', { maximumFractionDigits: 1 })}%` : '—'; }
+function conSigno(n, f = eur) { return `${n > 0.004 ? '+' : n < -0.004 ? '−' : ''}${f(Math.abs(n))}`; }
+function clase(n) { return n < -0.004 ? 'neg' : n > 0.004 ? 'pos' : ''; }
+function num(x) { return parseFloat(String(x ?? '').replace(',', '.')); }
+function fechaCorta(iso) { return new Date(iso + 'T12:00:00').toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' }); }
+function hoyISO() { return `${hoy.getFullYear()}-${pad(hoy.getMonth() + 1)}-${pad(hoy.getDate())}`; }
+function tiempo(dias) {
+  if (dias < 60) return `${dias} día${dias === 1 ? '' : 's'}`;
+  if (dias < 730) return `${dias} días (${(dias / 30.44).toLocaleString('es-ES', { maximumFractionDigits: 1 })} meses)`;
+  return `${dias} días (${(dias / 365.25).toLocaleString('es-ES', { maximumFractionDigits: 1 })} años)`;
+}
 
 function toast(msg, error = false) {
   const t = $('#toast');
@@ -78,10 +98,17 @@ function lista(mapa, tipo) {
     .sort((a, b) => b.total - a.total);
 }
 
+function preciosActuales() {
+  return Object.fromEntries(state.cotizaciones.map(c => [c.empresa, { precio: c.precio, actualizado: c.actualizado }]));
+}
+
 function patrimonio() {
   const liquidez = state.cuentas.reduce((s, c) => s + Number(c.saldo), 0);
-  const invertido = state.inversiones.reduce((s, i) => s + Number(i.valor_actual), 0);
-  const aportado = state.inversiones.reduce((s, i) => s + Number(i.aportado), 0);
+  // inversiones = fondos/otros que apuntas a mano + acciones de la pestaña Cartera
+  const t = state.cartera?.total || { valor: 0, invertido: 0 };
+  const f = state.fondo?.total || { valor: 0, invertido: 0 };
+  const invertido = state.inversiones.reduce((s, i) => s + Number(i.valor_actual), 0) + t.valor + f.valor;
+  const aportado = state.inversiones.reduce((s, i) => s + Number(i.aportado), 0) + t.invertido + f.invertido;
   return { liquidez, invertido, aportado, total: liquidez + invertido, plusvalia: invertido - aportado };
 }
 
@@ -161,14 +188,23 @@ function diagnostico() {
 
 // ─────────────────────────── datos ───────────────────────────
 async function cargarTodo() {
-  const [perfil, categorias, cuentas, inversiones, reglas] = await Promise.all([
+  const [perfil, categorias, cuentas, inversiones, reglas, operaciones, cotizaciones, historial] = await Promise.all([
     sb.from('perfil').select('*').maybeSingle(),
     sb.from('categorias').select('*').order('tipo').order('orden').order('nombre'),
     sb.from('cuentas').select('*').order('id'),
     sb.from('inversiones').select('*').order('id'),
     sb.from('reglas').select('*').order('patron'),
+    sb.from('operaciones').select('*').order('fecha').order('id'),
+    sb.from('cotizaciones').select('*'),
+    sb.from('precios_historial').select('empresa, fecha, precio').order('fecha'),
   ]);
-  for (const r of [perfil, categorias, cuentas, inversiones, reglas]) if (fallo(r.error)) return;
+  for (const r of [perfil, categorias, cuentas, inversiones, reglas, operaciones, cotizaciones, historial]) if (fallo(r.error)) return;
+  state.operaciones = operaciones.data; state.cotizaciones = cotizaciones.data; state.historial = historial.data;
+  const precios = preciosActuales();
+  state.cartera = calcularCartera(state.operaciones.filter(o => !esOpFondo(o)), hoyISO(), precios);
+  state.fondo = calcularCartera(state.operaciones.filter(esOpFondo), hoyISO(), precios);
+  state.cartera.abiertas.forEach(p => (p.esFondo = false));
+  state.fondo.abiertas.forEach(p => (p.esFondo = true));
   state.perfil = perfil.data; state.categorias = categorias.data; state.cuentas = cuentas.data;
   state.inversiones = inversiones.data; state.reglas = reglas.data;
   // movimientos (paginado de 1000 en 1000)
@@ -195,7 +231,7 @@ function irA(vista) {
 
 function pintar() {
   const v = $('#vista');
-  const vistas = { resumen: vResumen, movimientos: vMovimientos, informe: vInforme, patrimonio: vPatrimonio, salud: vSalud, ajustes: vAjustes };
+  const vistas = { resumen: vResumen, movimientos: vMovimientos, informe: vInforme, patrimonio: vPatrimonio, cartera: vCartera, salud: vSalud, ajustes: vAjustes };
   v.innerHTML = vistas[state.vista]();
   if (state.vista === 'ajustes') cargarNotificaciones();
 }
@@ -228,9 +264,10 @@ function barras(items, total, conPresupuesto = false) {
 
 function filaMov(m) {
   const c = cat(m.categoria_id);
-  const signo = m.tipo === 'gasto' ? '−' : '+';
+  const signo = m.tipo === 'gasto' ? '−' : m.tipo === 'traspaso' ? '⇄ ' : '+';
   const clase = m.tipo === 'gasto' ? 'neg' : m.tipo === 'ingreso' ? 'pos' : 'comp';
-  const sub = m.tipo === 'compensacion' ? `Compensa ${c ? esc(c.nombre) : '—'}` : (c ? esc(c.nombre) : 'Sin categoría');
+  const sub = m.tipo === 'compensacion' ? `Compensa ${c ? esc(c.nombre) : '—'}`
+    : m.tipo === 'traspaso' ? 'Traspaso entre tus cuentas · no cuenta como gasto' : (c ? esc(c.nombre) : 'Sin categoría');
   return `<li class="mov" data-accion="editar-mov" data-id="${m.id}">
     <span class="mov-ico" style="background:${c ? esc(c.color) : '#b0b7bd'}22">${c ? esc(c.icono) : '❔'}</span>
     <span class="mov-txt"><b>${esc(m.concepto || '(sin concepto)')}</b>
@@ -268,7 +305,7 @@ function vMovimientos() {
   const q = state.busqueda.toLowerCase();
   let movs = state.filtro === 'revisar' ? state.movimientos.filter(m => m.revisar) : movsDe(delMes(state.mes));
   if (state.filtro === 'gastos') movs = movs.filter(m => m.tipo === 'gasto');
-  if (state.filtro === 'ingresos') movs = movs.filter(m => m.tipo !== 'gasto');
+  if (state.filtro === 'ingresos') movs = movs.filter(m => m.tipo === 'ingreso' || m.tipo === 'compensacion');
   if (q) movs = movs.filter(m => (m.concepto + ' ' + (m.descripcion || '') + ' ' + (cat(m.categoria_id)?.nombre || '')).toLowerCase().includes(q));
 
   const grupos = new Map();
@@ -298,7 +335,7 @@ function vInforme() {
   const detalle = (c, esGasto) => {
     const g = new Map();
     for (const m of movs) {
-      if ((m.categoria_id ?? null) !== (c.id ?? null)) continue;
+      if ((m.categoria_id ?? null) !== (c.id ?? null) || m.tipo === 'traspaso') continue;
       if (esGasto ? m.tipo === 'ingreso' : m.tipo !== 'ingreso') continue;
       const comp = m.tipo === 'compensacion';
       const nombre = comp ? '↩ Compensaciones recibidas' : (m.concepto || '(sin concepto)').trim();
@@ -343,6 +380,69 @@ function vInforme() {
 }
 
 // ─────────────────────────── vista: patrimonio ───────────────────────────
+const ICONO_ENTIDAD = { sabadell: '🏦', revolut: '💳', efectivo: '💵', myinvestor: '📊' };
+function hace(fecha) {
+  const d = Math.floor((Date.now() - new Date(fecha)) / 864e5);
+  return d <= 0 ? 'hoy' : d === 1 ? 'ayer' : `hace ${d} días`;
+}
+
+// Recuento del dinero agrupado por sitio (Sabadell, Revolut, Efectivo…)
+function dondeEstaTuDinero(p) {
+  const grupos = new Map();
+  const grupo = nombre => {
+    const k = nombre.trim().toLowerCase();
+    if (!grupos.has(k)) grupos.set(k, { nombre: nombre.trim(), icono: ICONO_ENTIDAD[k] || '🏛️', filas: [], total: 0 });
+    return grupos.get(k);
+  };
+  for (const c of state.cuentas) {
+    const g = grupo(c.entidad || 'Otros');
+    g.filas.push({ accion: 'editar-cuenta', id: c.id, nombre: c.nombre, valor: Number(c.saldo),
+      sub: `${{ corriente: 'Efectivo / cuenta', ahorro: 'Ahorro', efectivo: 'En mano' }[c.tipo] || ''} · revisado ${hace(c.actualizado)}`
+        + (cuentaRevolut()?.id === c.id ? ' · baja al comprar acciones' : cuentaSabadell()?.id === c.id ? ' · baja al aportar al fondo' : '') });
+  }
+  const t = state.cartera.total;
+  if (state.cartera.empresas.length) {
+    const g = grupo('Revolut');
+    g.filas.push({ accion: 'ir', vista: 'cartera', nombre: 'Inversiones (acciones)', valor: t.valor, latente: t.latente,
+      sub: `${state.cartera.abiertas.length} empresa${state.cartera.abiertas.length === 1 ? '' : 's'} · ${t.sinPrecio ? 'parte a precio de compra' : 'a precio actual'} · ver Cartera →` });
+  }
+  const tf = state.fondo.total;
+  if (state.fondo.empresas.length) {
+    const g = grupo('MyInvestor');
+    g.filas.push({ accion: 'ver-fondo', nombre: 'Fondo indexado MSCI World', valor: tf.valor, latente: tf.latente,
+      sub: `aportado ${eur(tf.invertido)} · ${tf.sinPrecio ? 'a lo aportado (falta el valor liquidativo)' : 'a valor liquidativo actual'} · ver Cartera →` });
+  }
+  for (const i of state.inversiones) {
+    const g = grupo('Otras inversiones');
+    g.filas.push({ accion: 'editar-inv', id: i.id, nombre: i.nombre, valor: Number(i.valor_actual), latente: i.valor_actual - i.aportado,
+      sub: `${esc(i.tipo)} · aportado ${eur(i.aportado)}` });
+  }
+  for (const g of grupos.values()) g.total = g.filas.reduce((s, f) => s + f.valor, 0);
+  const lista = [...grupos.values()].sort((a, b) => b.total - a.total);
+  const total = lista.reduce((s, g) => s + Math.max(0, g.total), 0);
+  const colores = ['var(--verde)', 'var(--azul)', 'var(--naranja)', '#9b59d0', '#7f8c8d'];
+
+  return `<section class="tarjeta">
+    <div class="tarjeta-cab"><h2>¿Dónde está tu dinero?</h2></div>
+    ${total > 0 ? `<div class="reparto">${lista.filter(g => g.total > 0).map((g, i) =>
+      `<i style="width:${g.total / total * 100}%;background:${colores[i % colores.length]}" title="${esc(g.nombre)}"></i>`).join('')}</div>` : ''}
+    ${lista.length ? lista.map((g, i) => `
+      <div class="sitio">
+        <div class="sitio-cab"><span><i class="punto" style="background:${colores[i % colores.length]}"></i>${g.icono} <b>${esc(g.nombre)}</b></span>
+          <span><b>${eur(g.total)}</b> <small>${total > 0 ? pct(Math.max(0, g.total) / total) : ''}</small></span></div>
+        <ul class="filas peq">${g.filas.map(f => `
+          <li data-accion="${f.accion}" ${f.id ? `data-id="${f.id}"` : ''} ${f.vista ? `data-vista="${f.vista}"` : ''}>
+            <span>${esc(f.nombre)}<small>${f.sub}</small></span>
+            <span class="der"><b>${eur(f.valor)}</b>${f.latente !== undefined && Math.abs(f.latente) > 0.004 ? `<small class="${clase(f.latente)}">${conSigno(f.latente)}</small>` : ''}</span>
+          </li>`).join('')}</ul>
+      </div>`).join('') : '<p class="vacio">Añade tus cuentas para saber dónde está tu dinero.</p>'}
+    <div class="fila-botones">
+      <button class="btn btn-sec peq" data-accion="nueva-cuenta">+ Cuenta o efectivo</button>
+      <button class="btn btn-sec peq" data-accion="nueva-inv">+ Otra inversión</button>
+    </div>
+    <p class="ayuda">Toca una cuenta para corregir su saldo. Las compras de acciones salen del efectivo de Revolut y las aportaciones al fondo, del Sabadell (las ventas y reembolsos vuelven a esas cuentas). El valor de las acciones y del fondo se calcula solo desde la pestaña Cartera.</p>
+  </section>`;
+}
 function vPatrimonio() {
   const p = patrimonio();
   const rAnio = resumen(movsDe(delAnio(hoy.getFullYear())));
@@ -353,26 +453,11 @@ function vPatrimonio() {
     <div class="kpis dos">
       <div class="kpi grande"><small>Patrimonio total</small><b>${eur(p.total)}</b></div>
       <div class="kpi"><small>Liquidez</small><b>${eur(p.liquidez)}</b></div>
-      <div class="kpi"><small>Invertido</small><b>${eur(p.invertido)}</b>
+      <div class="kpi"><small>Inversiones</small><b>${eur(p.invertido)}</b>
         ${p.aportado ? `<small class="${p.plusvalia < 0 ? 'neg' : 'pos'}">${p.plusvalia >= 0 ? '+' : ''}${eur(p.plusvalia)} (${pct(p.plusvalia / p.aportado)})</small>` : ''}</div>
     </div>
 
-    <section class="tarjeta">
-      <div class="tarjeta-cab"><h2>Cuentas y efectivo</h2><button class="btn btn-sec peq" data-accion="nueva-cuenta">+ Añadir</button></div>
-      ${state.cuentas.length ? `<ul class="filas">${state.cuentas.map(c => `
-        <li data-accion="editar-cuenta" data-id="${c.id}"><span>${{ corriente: '🏦', ahorro: '🐷', efectivo: '💵' }[c.tipo] || '🏦'} ${esc(c.nombre)}</span><b>${eur(c.saldo)}</b></li>`).join('')}</ul>`
-      : '<p class="vacio">Añade tus cuentas para calcular tu colchón de emergencia.</p>'}
-    </section>
-
-    <section class="tarjeta">
-      <div class="tarjeta-cab"><h2>Inversiones</h2><button class="btn btn-sec peq" data-accion="nueva-inv">+ Añadir</button></div>
-      ${state.inversiones.length ? `<ul class="filas">${state.inversiones.map(i => {
-        const g = i.valor_actual - i.aportado;
-        return `<li data-accion="editar-inv" data-id="${i.id}"><span>📈 ${esc(i.nombre)} <small>${esc(i.tipo)} · aportado ${eur(i.aportado)}</small></span>
-          <span class="der"><b>${eur(i.valor_actual)}</b><small class="${g < 0 ? 'neg' : 'pos'}">${g >= 0 ? '+' : ''}${eur(g)}${Number(i.aportado) ? ` (${pct(g / i.aportado)})` : ''}</small></span></li>`; }).join('')}</ul>`
-      : '<p class="vacio">Aún no has añadido inversiones.</p>'}
-      <p class="ayuda">Actualiza el valor actual de vez en cuando (por ejemplo, una vez al mes).</p>
-    </section>
+    ${dondeEstaTuDinero(p)}
 
     <section class="tarjeta">
       <h2>Objetivos ${hoy.getFullYear()}</h2>
@@ -386,6 +471,285 @@ function vPatrimonio() {
         <p class="ayuda">${rAnio.balance < 0 ? `Faltan por generar ${eur(-rAnio.balance)}.` : `Se tienen ${eur(rAnio.balance)} de más. 👍`}</p>
       </div>
     </section>`;
+}
+
+// ─────────────────────────── gráficos de líneas (SVG, sin librerías) ───────────────────────────
+// series: [{ nombre, color, puntos: [[fechaISO, valor], …], discontinua }]
+const GRAFICOS = new Map();   // id → datos, para el tooltip al pasar el dedo/ratón
+function graficoLineas(id, series, { formato = eur, vacio = 'Aún no hay datos suficientes.' } = {}) {
+  series = series.filter(s => s.puntos.length);
+  const fechas = [...new Set(series.flatMap(s => s.puntos.map(p => p[0])))].sort();
+  if (fechas.length < 2) return `<p class="vacio grafico-vacio">${vacio}</p>`;
+  const W = 360, H = 170, L = 4, R = 4, T = 10, B = 20;
+  const t0 = Date.parse(fechas[0]), t1 = Date.parse(fechas.at(-1));
+  const vals = series.flatMap(s => s.puntos.map(p => p[1]));
+  let y0 = Math.min(...vals), y1 = Math.max(...vals);
+  const margen = (y1 - y0) * 0.12 || Math.abs(y1) * 0.05 || 1;
+  y0 -= margen; y1 += margen;
+  const X = f => L + (Date.parse(f) - t0) / (t1 - t0 || 1) * (W - L - R);
+  const Y = v => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
+  const rejilla = [0.25, 0.5, 0.75].map(k => { const v = y0 + (y1 - y0) * k; return `
+    <line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" class="g-rejilla"/>
+    <text x="${L}" y="${Y(v) - 3}" class="g-eje">${formato(v)}</text>`; }).join('');
+  const lineas = series.map(s => `<path d="${s.puntos.map((p, i) => `${i ? 'L' : 'M'}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join('')}"
+      fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" ${s.discontinua ? 'stroke-dasharray="5 4"' : ''}/>`).join('');
+  const ultimo = series.map(s => { const p = s.puntos.at(-1); return s.puntos.length > 1 && !s.discontinua
+    ? `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="4" fill="${s.color}" stroke="var(--tarjeta)" stroke-width="2"/>` : ''; }).join('');
+  GRAFICOS.set(id, { series, fechas, X, Y, W, formato });
+  return `<figure class="glinea" data-grafico="${id}">
+    <div class="g-leyenda">${series.map(s => `<span><i style="background:${s.color}" class="${s.discontinua ? 'disc' : ''}"></i>${esc(s.nombre)} <b>${formato(s.puntos.at(-1)[1])}</b></span>`).join('')}</div>
+    <div class="g-lienzo">
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(series.map(s => s.nombre).join(' y '))} desde ${fechaCorta(fechas[0])}">
+        ${rejilla}${lineas}${ultimo}
+        <line class="g-cursor" x1="0" x2="0" y1="${T}" y2="${H - B}" hidden/>
+        <text x="${L}" y="${H - 6}" class="g-eje">${fechaCorta(fechas[0])}</text>
+        <text x="${W - R}" y="${H - 6}" class="g-eje" text-anchor="end">${fechaCorta(fechas.at(-1))}</text>
+      </svg>
+      <div class="g-tip" hidden></div>
+    </div>
+  </figure>`;
+}
+
+// tooltip: valor de cada serie en la fecha más cercana al dedo/ratón
+document.addEventListener('pointermove', e => {
+  const fig = e.target.closest?.('.glinea');
+  document.querySelectorAll('.glinea .g-tip:not([hidden])').forEach(t => { if (!fig || !fig.contains(t)) { t.hidden = true; t.parentElement.querySelector('.g-cursor').setAttribute('hidden', ''); } });
+  if (!fig) return;
+  const g = GRAFICOS.get(fig.dataset.grafico); if (!g) return;
+  const svg = fig.querySelector('svg'), caja = svg.getBoundingClientRect();
+  const x = (e.clientX - caja.left) / caja.width * g.W;
+  const f = g.fechas.reduce((a, b) => Math.abs(g.X(b) - x) < Math.abs(g.X(a) - x) ? b : a);
+  const cursor = svg.querySelector('.g-cursor');
+  cursor.setAttribute('x1', g.X(f)); cursor.setAttribute('x2', g.X(f)); cursor.removeAttribute('hidden');
+  const tip = fig.querySelector('.g-tip');
+  const filas = g.series.map(s => { const p = [...s.puntos].reverse().find(q => q[0] <= f); return p ? `<span><i style="background:${s.color}"></i>${esc(s.nombre)}: <b>${g.formato(p[1])}</b></span>` : ''; }).join('');
+  tip.innerHTML = `<b>${fechaCorta(f)}</b>${filas}`;
+  tip.hidden = false;
+  const px = g.X(f) / g.W * caja.width;
+  tip.style.left = `${Math.min(Math.max(px, 70), caja.width - 70)}px`;
+});
+
+// Historial de precios de una compañía/fondo: [[fecha, precio], …]
+function historialDe(clave) {
+  return state.historial.filter(h => h.empresa === clave).map(h => [h.fecha, Number(h.precio)]);
+}
+
+// Evolución de lo que vale una cartera frente a lo que te costó, día a día
+function evolucion(ops) {
+  const claves = new Set(ops.map(o => o.empresa.trim().toLowerCase()));
+  const hist = state.historial.filter(h => claves.has(h.empresa));
+  // desde el primer día con precio guardado (antes no hay datos con los que dibujar)
+  const desde = hist[0]?.fecha;
+  if (!desde) return { valor: [], invertido: [] };
+  const fechas = [...new Set([...hist.map(h => h.fecha), ...ops.map(o => o.fecha)])].filter(f => f >= desde).sort();
+  const valor = [], invertido = [];
+  for (const d of fechas) {
+    const precios = {};
+    for (const h of hist) if (h.fecha <= d) precios[h.empresa] = { precio: h.precio, actualizado: h.fecha };   // el último conocido
+    const c = calcularCartera(ops.filter(o => o.fecha <= d), d, precios);
+    valor.push([d, c.total.valor]); invertido.push([d, c.total.invertido]);
+  }
+  return { valor, invertido };
+}
+
+// ─────────────────────────── vista: cartera (acciones y fondo) ───────────────────────────
+// Todas las posiciones abiertas (acciones + fondo), para localizarlas por índice desde los botones
+function posicionesAbiertas() { return [...state.cartera.abiertas, ...state.fondo.abiertas]; }
+
+function vCartera() {
+  const sub = state.subCartera;
+  const chips = `<div class="chips segmentos">
+      <button class="chip ${sub === 'acciones' ? 'activo' : ''}" data-accion="sub-cartera" data-s="acciones">📈 Acciones · Revolut</button>
+      <button class="chip ${sub === 'fondo' ? 'activo' : ''}" data-accion="sub-cartera" data-s="fondo">🌍 Fondo · MyInvestor</button>
+    </div>`;
+  return chips + (sub === 'fondo' ? vInversion(state.fondo, true) : vInversion(state.cartera, false));
+}
+
+function vInversion(c, esFondo) {
+  const t = c.total;
+  const V = vocab(esFondo);
+  const pre = esFondo ? 'fondo' : 'accion';
+  const botones = `<div class="fila-botones cartera-botones">
+      <button class="btn btn-primario" data-accion="nueva-compra" data-clase="${pre}">+ ${V.Compra}</button>
+      <button class="btn btn-sec" data-accion="nueva-venta" data-clase="${pre}" ${c.abiertas.length ? '' : 'disabled'}>− ${V.Venta}</button>
+    </div>`;
+  if (!c.empresas.length) return esFondo ? `
+    <section class="tarjeta centro">
+      <h2>🌍 ${FONDO.nombre}</h2>
+      <p class="ayuda">ISIN ${FONDO.isin} · fondo indexado al MSCI World · en MyInvestor</p>
+      <p class="ayuda">🔁 Cada mes se apunta sola tu aportación mensual (${eur(state.perfil?.aportacion_fondo ?? 50)} el día ${state.perfil?.dia_aportacion ?? 25}); puedes cambiarla abajo.</p>
+      ${tarjetaAportacionMensual()}
+      <p class="ayuda">Apunta cada aportación con el dinero y el valor liquidativo del día. El dinero sale del Sabadell y la app calcula
+        tus participaciones, tu valor liquidativo medio y cuánto vas ganando.</p>
+      ${botones}
+    </section>` : `
+    <section class="tarjeta centro">
+      <h2>Tu cartera de acciones</h2>
+      <p class="ayuda">Apunta cada compra (dinero invertido, número de acciones y precio) y, cuando vendas, el precio de venta.
+        El dinero sale del efectivo de Revolut y la app calcula tus comisiones, tu precio medio y cuánto has ganado o perdido.</p>
+      ${botones}
+    </section>`;
+
+  const ganTotal = t.latente + t.resultado;
+  const frase = esFondo
+    ? `Has aportado <b>${eur(t.aportado)}</b> y hoy vale <b>${eur(t.valor + 0)}</b>${t.recibido ? ` (más ${eur(t.recibido)} que ya reembolsaste)` : ''}:
+       ${ganTotal >= 0 ? 'vas ganando' : 'vas perdiendo'} <b class="${clase(ganTotal)}">${eur(Math.abs(ganTotal))}</b>
+       (${conSigno(t.aportado ? ganTotal / t.aportado : NaN, pct1)}).`
+    : t.nVentas
+      ? `${t.resultado >= 0 ? 'Con tus ventas has ganado' : 'Con tus ventas has perdido'} <b>${eur(Math.abs(t.resultado))}</b>
+         (${conSigno(t.rentabilidad, pct1)} sobre lo que te costaron). ${t.nGanadoras} de ${t.nVentas} venta${t.nVentas > 1 ? 's' : ''} con beneficio.`
+      : 'Todavía no has vendido nada: el resultado aparecerá cuando registres tu primera venta.';
+
+  const kpis = esFondo ? `
+      <div class="kpi"><small>Valor ahora</small><b>${eur(t.valor)}</b><small class="nota">${t.sinPrecio ? 'sin valor liquidativo actual' : 'a valor liquidativo actual'}</small></div>
+      <div class="kpi"><small>Aportado</small><b>${eur(t.invertido)}</b><small class="nota">${c.abiertas[0] ? fmtAcc.format(c.abiertas[0].acciones) + ' particip.' : ''}</small></div>
+      <div class="kpi"><small>Ganancia</small><b class="${clase(ganTotal)}">${conSigno(ganTotal)}</b><small class="nota ${clase(ganTotal)}">${conSigno(t.aportado ? ganTotal / t.aportado : NaN, pct1)}</small></div>` : `
+      <div class="kpi"><small>Valor ahora</small><b>${eur(t.valor)}</b><small class="nota">invertido ${eur(t.invertido)}${Math.abs(t.latente) > 0.004 ? ` · <span class="${clase(t.latente)}">${conSigno(t.latente)}</span>` : ''}</small></div>
+      <div class="kpi"><small>Resultado ventas</small><b class="${clase(t.resultado)}">${conSigno(t.resultado)}</b>${t.nVentas ? `<small class="nota ${clase(t.resultado)}">${conSigno(t.rentabilidad, pct1)}</small>` : ''}</div>
+      <div class="kpi"><small>Comisiones</small><b class="neg">${eur(t.comisiones)}</b><small class="nota">${t.aportado ? pct1(t.comisiones / t.aportado) + ' de lo aportado' : ''}</small></div>`;
+
+  return `
+    ${c.errores.length ? `<p class="frase mal">⚠️ Hay ${esFondo ? 'reembolsos' : 'ventas'} con más ${V.unidad} de las que tenías en esa fecha (${c.errores.map(v => esc(v.empresa)).join(', ')}). Revisa esas operaciones.</p>` : ''}
+    <div class="kpis">${kpis}</div>
+    <p class="frase ${(esFondo ? ganTotal : t.resultado) < 0 ? 'mal' : 'bien'}">${frase}</p>
+    ${t.sinPrecio ? `<p class="ayuda centro">${esFondo ? 'Falta el valor liquidativo de hoy' : t.sinPrecio === 1 ? 'Una empresa no tiene precio actual' : `${t.sinPrecio} empresas no tienen precio actual`}: se cuenta a lo que te costó. Ábrelo y toca «Actualizar precio».</p>` : ''}
+    ${botones}
+    ${!esFondo && c.abiertas.length ? `<button class="btn btn-sec ancho peq" data-accion="actualizar-precios">↻ Actualizar precios (Finnhub)</button>
+      <p class="ayuda centro">Se actualizan solos cada día laborable al cierre de la bolsa de EE. UU. ${c.abiertas.some(p => !p.ticker) ? '⚠️ Pon el ticker (p. ej. NVDA) en las compras para que Finnhub las encuentre.' : ''}</p>` : ''}
+
+    <section class="tarjeta">
+      <h2>Evolución</h2>
+      ${(() => { const ev = evolucion(state.operaciones.filter(o => esFondo ? esOpFondo(o) : !esOpFondo(o)));
+        return graficoLineas(`evo-${pre}`, [
+          { nombre: 'Lo que vale', color: 'var(--azul)', puntos: ev.valor },
+          { nombre: esFondo ? 'Lo aportado' : 'Lo invertido', color: 'var(--suave)', puntos: ev.invertido, discontinua: true },
+        ], { vacio: esFondo ? 'El gráfico aparecerá cuando tengas valores liquidativos de al menos dos días distintos (cada vez que actualices el precio se guarda uno).' : 'El gráfico aparecerá cuando haya precios de al menos dos días distintos (Finnhub guarda uno cada día laborable).' }); })()}
+    </section>
+
+    <section class="tarjeta">
+      <h2>${esFondo ? 'Tu fondo' : 'Posiciones abiertas'}</h2>
+      ${c.abiertas.length ? c.abiertas.map(p => posicionHTML(p, esFondo)).join('') : `<p class="vacio">${esFondo ? 'Lo has reembolsado todo.' : 'Lo has vendido todo.'}</p>`}
+    </section>
+
+    ${!esFondo || c.ventas.length ? `<section class="tarjeta">
+      <h2>${esFondo ? 'Reembolsos' : 'Ventas realizadas'}</h2>
+      ${c.ventas.length ? `<ul class="filas">${c.ventas.map(v => `
+        <li data-accion="editar-op" data-id="${v.op.id}">
+          <span><b>${esc(v.empresa)}</b><small>${fechaCorta(v.fecha)} · ${fmtAcc.format(v.acciones)} ${esFondo ? 'part.' : 'acc.'} a ${fmtPrecio.format(v.precio)} · ${tiempo(v.dias)}</small>
+            <small>Te costaron ${eur(v.coste)} · recibiste ${eur(v.recibido)}</small></span>
+          <span class="der"><b class="${clase(v.ganancia)}">${conSigno(v.ganancia)}</b><small class="${clase(v.ganancia)}">${conSigno(v.rentabilidad, pct1)}</small></span>
+        </li>`).join('')}</ul>` : '<p class="vacio">Aún no has vendido ninguna acción.</p>'}
+    </section>` : ''}
+
+    ${esFondo ? `${tarjetaAportacionMensual()}
+      <p class="ayuda centro">Un fondo se puede traspasar a otro sin pagar impuestos; solo tributas al reembolsar.</p>` : `<section class="tarjeta">
+      <h2>Total por empresa</h2>
+      <ul class="filas">${c.empresas.map(e => `
+        <li><span><b>${esc(e.empresa)}</b><small>Aportado ${eur(e.aportado)} · recuperado ${eur(e.recibido)}${e.abierta ? ` · dentro ${eur(e.invertido)}` : ' · cerrada'}</small></span>
+          <span class="der">${e.ventas.length ? `<b class="${clase(e.resultado)}">${conSigno(e.resultado)}</b><small>${conSigno(e.costeVendido ? e.resultado / e.costeVendido : NaN, pct1)}</small>` : '<small>sin ventas</small>'}</span></li>`).join('')}
+        <li class="fila-total"><span><b>Total</b><small>Aportado ${eur(t.aportado)} · recuperado ${eur(t.recibido)} · dentro ${eur(t.invertido)}</small></span>
+          <span class="der"><b class="${clase(t.resultado)}">${conSigno(t.resultado)}</b><small>${t.nVentas ? conSigno(t.rentabilidad, pct1) : ''}</small></span></li>
+      </ul>
+      <p class="ayuda">El resultado solo cuenta lo que ya has vendido. Las ventas se casan con tus compras más antiguas primero (FIFO, como hace Hacienda) y el coste incluye las comisiones.</p>
+    </section>`}`;
+}
+
+// Aportación mensual fija al fondo (la apunta sola la base de datos cada mes)
+function tarjetaAportacionMensual() {
+  const p = state.perfil || {};
+  const importe = Number(p.aportacion_fondo ?? 50), dia = p.dia_aportacion ?? 25;
+  return `<section class="tarjeta aporte-mensual">
+    <div class="tarjeta-cab"><h2>🔁 Aportación mensual</h2>
+      <button class="btn btn-sec peq" data-accion="editar-aportacion">Editar</button></div>
+    ${importe > 0
+      ? `<p><b>${eur(importe)}</b> al mes, el día <b>${dia}</b>, desde el Sabadell.</p>
+         <p class="ayuda">Se apunta sola ese día con el último valor liquidativo que tengas puesto (luego puedes corregirlo con el de MyInvestor).
+           Si ese mes ya has apuntado una aportación a mano, no se duplica.</p>`
+      : '<p class="ayuda">Desactivada. Pulsa «Editar» para poner una cantidad.</p>'}
+  </section>`;
+}
+
+function formAportacionMensual() {
+  const p = state.perfil || {};
+  abrirFormulario({
+    titulo: 'Aportación mensual al fondo',
+    campos: [
+      { name: 'aportacion_fondo', label: 'Cantidad al mes (€) · 0 para desactivarla', type: 'number', step: '0.01', value: p.aportacion_fondo ?? 50, required: true },
+      { name: 'dia_aportacion', label: 'Día del mes (1-28)', type: 'number', step: '1', value: p.dia_aportacion ?? 25, required: true },
+      { type: 'info', label: 'El dinero se descuenta del Sabadell. Los cambios valen a partir de la próxima aportación.' },
+    ],
+    onGuardar: async d => {
+      const importe = num(d.aportacion_fondo), dia = Math.round(num(d.dia_aportacion));
+      if (!(importe >= 0)) { toast('Escribe una cantidad válida', true); return false; }
+      if (!(dia >= 1 && dia <= 28)) { toast('El día tiene que estar entre 1 y 28', true); return false; }
+      const { error } = await sb.from('perfil').update({ aportacion_fondo: importe, dia_aportacion: dia }).eq('user_id', state.user.id);
+      if (fallo(error)) return false;
+      toast('Aportación mensual guardada');
+    },
+  });
+}
+
+function posicionHTML(p, esFondo = false) {
+  const i = posicionesAbiertas().indexOf(p);
+  const V = vocab(esFondo);
+  // fondo: variación del valor liquidativo de cada aportación respecto a la anterior
+  const compras = p.ops.filter(o => o.tipo === 'compra');
+  const varVL = o => { const k = compras.indexOf(o); return k > 0 ? Number(o.precio) / Number(compras[k - 1].precio) - 1 : null; };
+  return `<details class="posicion" ${esFondo ? 'open' : ''}>
+    <summary>
+      <span class="pos-ico">${V.ico}</span>
+      <span class="mov-txt"><b>${esc(p.empresa)}${p.ticker ? ` <small>${esc(p.ticker)}</small>` : ''}</b>
+        <small>${fmtAcc.format(p.acciones)} ${V.unidad} · ${esFondo ? 'VL medio' : 'precio medio'} ${fmtPrecio.format(p.precioMedio)}</small></span>
+      <span class="der"><b>${eur(p.valor)}</b>${p.precioActual !== null ? `<small class="${clase(p.latente)}">${conSigno(p.latente)} (${conSigno(p.invertido ? p.latente / p.invertido : NaN, pct1)})</small>` : '<small>a precio de compra</small>'}</span>
+    </summary>
+    <div class="pos-cuerpo">
+      <div class="datos">
+        <div><small>${esFondo ? 'Total aportado' : 'Total invertido'}</small><b>${eur(p.invertido)}</b></div>
+        <div><small>${esFondo ? 'Participaciones' : 'Nº de acciones'}</small><b>${fmtAcc.format(p.acciones)}</b></div>
+        <div><small>${esFondo ? 'Valor liquidativo medio' : 'Precio de compra medio'}</small><b>${fmtPrecio.format(p.precioMedio)}</b></div>
+        <div><small>Comisiones</small><b>${eur(p.comisionesAbiertas)} <small>(${pct1(p.invertido ? p.comisionesAbiertas / p.invertido : NaN)})</small></b></div>
+        <div><small>${esFondo ? 'Nº de aportaciones' : 'Dinero real'}</small><b>${esFondo ? compras.length : eur(p.real)}</b></div>
+        <div><small>Tiempo transcurrido</small><b>${tiempo(p.dias)}</b></div>
+        <div class="dato-ancho"><small>${esFondo ? 'Valor liquidativo actual' : 'Precio actual'}</small>
+          <b>${p.precioActual !== null ? `${fmtPrecio.format(p.precioActual)} <small>(${hace(p.precioFecha)})</small>` : '—'}</b>
+          ${p.precioActual !== null ? `<small>Valor ${eur(p.valor)} · sin ${esFondo ? 'reembolsar' : 'vender'}: <span class="${clase(p.latente)}">${conSigno(p.latente)}</span></small>` : ''}
+          <button class="btn btn-sec peq" data-accion="precio-actual" data-pos="${i}">Actualizar precio</button></div>
+      </div>
+
+      <h3>${esFondo ? 'Aportaciones y reembolsos' : 'Operaciones'}</h3>
+      <ul class="filas peq">${[...p.ops].reverse().map(o => {
+        const com = o.tipo === 'compra' ? o.importe - o.precio * o.acciones : o.precio * o.acciones - o.importe;
+        const vv = esFondo && o.tipo === 'compra' ? varVL(o) : null;
+        return `<li data-accion="editar-op" data-id="${o.id}">
+          <span><b>${o.tipo === 'compra' ? `🟢 ${V.Compra}` : `🔴 ${V.Venta}`} · ${fechaCorta(o.fecha)}</b>
+            <small>${fmtAcc.format(o.acciones)} ${esFondo ? 'part.' : 'acc.'} a ${fmtPrecio.format(o.precio)}${vv !== null ? ` · <span class="${clase(vv)}">${conSigno(vv, pct1)} vs anterior</span>` : ''}${Math.abs(com) > 0.005 || !esFondo ? ` · comisión ${eur(com)}` : ''}</small>
+            ${o.notas ? `<small class="nota-op">${o.notas.startsWith('Apuntada sola') ? '🔔 ' : ''}${esc(o.notas)}</small>` : ''}</span>
+          <b>${eur(o.importe)}</b></li>`; }).join('')}</ul>
+
+      <h3>${esFondo ? 'Valor liquidativo' : 'Precio'}</h3>
+      ${(() => { const h = historialDe(p.clave);
+        return graficoLineas(`precio-${i}`, [
+          { nombre: esFondo ? 'Valor liquidativo' : 'Precio', color: 'var(--azul)', puntos: h, formato: fmtPrecio.format },
+          { nombre: esFondo ? 'Tu VL medio' : 'Tu precio medio', color: 'var(--suave)', discontinua: true,
+            puntos: h.length > 1 ? [[h[0][0], p.precioMedio], [h.at(-1)[0], p.precioMedio]] : [] },
+        ], { formato: fmtPrecio.format, vacio: 'El gráfico aparecerá cuando haya precios de al menos dos días.' }); })()}
+
+      <h3>¿Y si ${esFondo ? 'el valor liquidativo llega a' : 'cotiza a'}…?</h3>
+      <div class="simular-caja">
+        <input type="number" step="any" min="0" inputmode="decimal" class="simular" data-pos="${i}" placeholder="${esFondo ? 'Valor liquidativo (€)' : 'Precio por acción (€)'}">
+        <p class="ayuda simular-res" id="sim-${i}">Escribe un precio para ver cuánto valdría tu posición.</p>
+      </div>
+
+      <h3>Rentabilidades estimadas</h3>
+      <table class="tabla-escenarios">
+        <thead><tr><th>Variación</th><th>${esFondo ? 'VL' : 'Precio'}</th><th>Valor</th><th>Ganancia / pérdida</th></tr></thead>
+        <tbody>${VARIACIONES.map(v => { const e = escenario(p, v); return `<tr>
+          <td class="${clase(v)}">${conSigno(v, pct1)}</td><td>${fmtPrecio.format(e.precio)}</td><td>${eur(e.valor)}</td>
+          <td class="${clase(e.ganancia)}">${conSigno(e.ganancia)}</td></tr>`; }).join('')}</tbody>
+      </table>
+      <p class="ayuda">${esFondo ? 'Respecto a tu valor liquidativo medio.' : 'Sin contar la comisión que pagarías al vender.'}</p>
+    </div>
+  </details>`;
 }
 
 // ─────────────────────────── vista: salud ───────────────────────────
@@ -543,8 +907,9 @@ function campoHTML(c) {
     `<option value="${esc(o.value)}" ${String(o.value) === String(c.value ?? '') ? 'selected' : ''} ${o.grupo ? `data-grupo="${o.grupo}"` : ''}>${esc(o.text)}</option>`).join('')}</select></label>`;
   if (c.type === 'checkbox') return `<label class="check ${c.clase || ''}"><input type="checkbox" name="${c.name}" ${c.value ? 'checked' : ''}> ${c.label}</label>`;
   if (c.type === 'textarea') return `<label>${c.label}<textarea name="${c.name}" rows="2">${v}</textarea></label>`;
-  if (c.type === 'info') return `<p class="ayuda">${c.label}</p>`;
-  return `<label class="${c.clase || ''}">${c.label}<input name="${c.name}" type="${c.type || 'text'}" value="${v}" ${c.step ? `step="${c.step}"` : ''} ${c.required ? 'required' : ''} ${c.placeholder ? `placeholder="${esc(c.placeholder)}"` : ''}></label>`;
+  if (c.type === 'info') return `<p class="ayuda" ${c.id ? `id="${c.id}"` : ''}>${c.label}</p>`;
+  const lista = c.lista ? `<datalist id="lista-${c.name}">${c.lista.map(x => `<option value="${esc(x)}">`).join('')}</datalist>` : '';
+  return `<label class="${c.clase || ''}">${c.label}<input name="${c.name}" type="${c.type || 'text'}" value="${v}" ${c.step ? `step="${c.step}"` : ''} ${c.required ? 'required' : ''} ${c.placeholder ? `placeholder="${esc(c.placeholder)}"` : ''} ${c.lista ? `list="lista-${c.name}" autocomplete="off"` : ''}>${lista}</label>`;
 }
 
 function opcionesCategoria() {
@@ -558,7 +923,8 @@ function formMovimiento(m = null) {
     titulo: nuevo ? 'Nuevo movimiento' : 'Editar movimiento',
     campos: [
       { name: 'tipo', label: 'Tipo', type: 'select', value: m.tipo, options: [
-        { value: 'gasto', text: '− Gasto' }, { value: 'ingreso', text: '+ Ingreso' }, { value: 'compensacion', text: '↩ Compensación (me devuelven un gasto)' }] },
+        { value: 'gasto', text: '− Gasto' }, { value: 'ingreso', text: '+ Ingreso' }, { value: 'compensacion', text: '↩ Compensación (me devuelven un gasto)' },
+        { value: 'traspaso', text: '⇄ Traspaso entre mis cuentas (no cuenta)' }] },
       { name: 'importe', label: 'Importe (€)', type: 'number', step: '0.01', value: m.importe, required: true },
       { name: 'concepto', label: 'Concepto', value: m.concepto, required: true },
       { name: 'categoria_id', label: 'Categoría', type: 'select', value: m.categoria_id ?? '', options: opcionesCategoria() },
@@ -575,7 +941,9 @@ function formMovimiento(m = null) {
       const grupo = tipo === 'ingreso' ? 'ingreso' : 'gasto';
       $$('option[data-grupo]', form.categoria_id).forEach(o => { o.hidden = o.dataset.grupo !== grupo; });
       if (form.categoria_id.selectedOptions[0]?.hidden) form.categoria_id.value = '';
-      $$('.solo-gasto', form).forEach(el => (el.hidden = tipo === 'ingreso'));
+      $$('.solo-gasto', form).forEach(el => (el.hidden = tipo === 'ingreso' || tipo === 'traspaso'));
+      form.categoria_id.closest('label').hidden = tipo === 'traspaso';
+      if (tipo === 'traspaso') form.categoria_id.value = '';
     },
     onGuardar: async d => {
       const fila = {
@@ -586,7 +954,7 @@ function formMovimiento(m = null) {
       if (d.tipo === 'compensacion' && !fila.categoria_id) { toast('Elige qué categoría de gasto compensa', true); return false; }
       const { error } = nuevo ? await sb.from('movimientos').insert(fila) : await sb.from('movimientos').update(fila).eq('id', m.id);
       if (fallo(error)) return false;
-      if (d.crear_regla && d.patron?.trim() && fila.categoria_id && d.tipo !== 'ingreso') {
+      if (d.crear_regla && d.patron?.trim() && fila.categoria_id && d.tipo !== 'ingreso' && d.tipo !== 'traspaso') {
         const { error: e2 } = await sb.from('reglas').upsert({ patron: d.patron.trim().toUpperCase(), categoria_id: fila.categoria_id, user_id: state.user.id }, { onConflict: 'user_id,patron' });
         if (!fallo(e2)) toast('Regla guardada');
       } else toast('Guardado');
@@ -599,13 +967,15 @@ function formCuenta(c = null) {
   abrirFormulario({
     titulo: c ? 'Editar cuenta' : 'Nueva cuenta',
     campos: [
+      { name: 'entidad', label: 'Dónde está (banco o sitio)', value: c?.entidad ?? '', required: true, placeholder: 'Sabadell',
+        lista: [...new Set(['Sabadell', 'Revolut', 'Efectivo', ...state.cuentas.map(x => x.entidad)])] },
       { name: 'nombre', label: 'Nombre', value: c?.nombre, required: true, placeholder: 'Cuenta Sabadell' },
       { name: 'tipo', label: 'Tipo', type: 'select', value: c?.tipo || 'ahorro', options: [
-        { value: 'corriente', text: '🏦 Cuenta corriente' }, { value: 'ahorro', text: '🐷 Cuenta de ahorro' }, { value: 'efectivo', text: '💵 Efectivo' }] },
+        { value: 'corriente', text: '🏦 Cuenta corriente / efectivo en el banco' }, { value: 'ahorro', text: '🐷 Cuenta de ahorro' }, { value: 'efectivo', text: '💵 Efectivo en mano' }] },
       { name: 'saldo', label: 'Saldo actual (€)', type: 'number', step: '0.01', value: c?.saldo ?? 0, required: true },
     ],
     onGuardar: async d => {
-      const fila = { nombre: d.nombre, tipo: d.tipo, saldo: Number(d.saldo), actualizado: new Date().toISOString() };
+      const fila = { entidad: d.entidad.trim(), nombre: d.nombre.trim(), tipo: d.tipo, saldo: num(d.saldo), actualizado: new Date().toISOString() };
       return !fallo((c ? await sb.from('cuentas').update(fila).eq('id', c.id) : await sb.from('cuentas').insert(fila)).error);
     },
     onBorrar: c ? async () => !fallo((await sb.from('cuentas').delete().eq('id', c.id)).error) : null,
@@ -626,6 +996,187 @@ function formInversion(i = null) {
       return !fallo((i ? await sb.from('inversiones').update(fila).eq('id', i.id) : await sb.from('inversiones').insert(fila)).error);
     },
     onBorrar: i ? async () => !fallo((await sb.from('inversiones').delete().eq('id', i.id)).error) : null,
+  });
+}
+
+// Cuenta de la que sale el dinero de las compras de acciones: el efectivo de Revolut
+function cuentaRevolut() {
+  const rev = state.cuentas.filter(c => (c.entidad || '').toLowerCase() === 'revolut');
+  return rev.find(c => c.tipo !== 'efectivo') || rev[0] || null;
+}
+// Cuenta de la que salen las aportaciones al fondo: el Sabadell
+function cuentaSabadell() {
+  const s = state.cuentas.filter(c => (c.entidad || '').toLowerCase() === 'sabadell');
+  return s.find(c => c.tipo !== 'efectivo') || s[0] || null;
+}
+
+// El fondo de MyInvestor (se usa como valor por defecto)
+const FONDO = { nombre: 'iShares Developed World Index Fund', isin: 'IE000ZYRH0Q7' };
+
+// Palabras según sea una acción o un fondo
+function vocab(esFondo) {
+  return esFondo
+    ? { compra: 'aportación', venta: 'reembolso', Compra: 'Aportación', Venta: 'Reembolso', unidad: 'participaciones', precio: 'valor liquidativo', quien: 'Fondo', codigo: 'ISIN', nueva: 'Nueva', ico: '🌍' }
+    : { compra: 'compra', venta: 'venta', Compra: 'Compra', Venta: 'Venta', unidad: 'acciones', precio: 'precio', quien: 'Compañía', codigo: 'Ticker', nueva: 'Nueva', ico: '📈' };
+}
+const esOpFondo = o => o.clase === 'fondo';
+
+// Compra/venta de acciones o aportación/reembolso del fondo.
+// tipo: 'compra' | 'venta'; o: operación existente (para editarla); clase: 'accion' | 'fondo'
+function formOperacion(tipo, o = null, claseOp = 'accion') {
+  const nueva = !o;
+  tipo = o?.tipo || tipo;
+  claseOp = o?.clase || claseOp;
+  const esFondo = claseOp === 'fondo';
+  const V = vocab(esFondo);
+  const mismas = state.operaciones.filter(x => (x.clase || 'accion') === claseOp);
+  const resto = mismas.filter(x => x.id !== o?.id);                       // todas menos la que se edita
+  const sin = calcularCartera(resto, hoyISO());
+  const nombresConocidos = [...new Set(mismas.map(x => x.empresa.trim()))].sort();
+  const codigoDe = nombre => sin.empresas.find(e => e.clave === nombre.trim().toLowerCase())?.ticker || '';
+  const tengoDe = nombre => sin.abiertas.find(e => e.clave === nombre.trim().toLowerCase())?.acciones || 0;
+
+  const leer = form => {
+    const precio = num(form.precio.value), importeTxt = form.importe.value;
+    let acciones = num(form.acciones.value);
+    let importe = num(importeTxt);
+    // fondo: si no pones las participaciones, se calculan con dinero ÷ valor liquidativo
+    if (esFondo && tipo === 'compra' && form.acciones.value === '' && importe > 0 && precio > 0) acciones = importe / precio;
+    if (tipo === 'venta' && importeTxt === '') importe = precio * acciones;
+    return { id: o?.id, _propuesta: true, tipo, clase: claseOp, empresa: (form.empresa.value || '').trim(),
+      ticker: form.ticker?.value.trim().toUpperCase() || null, fecha: form.fecha.value, acciones, precio, importe,
+      cuenta_id: form.cuenta_id.value ? Number(form.cuenta_id.value) : null };
+  };
+
+  let campos;
+  if (tipo === 'compra') {
+    campos = esFondo ? [
+      { name: 'empresa', label: 'Fondo', value: o?.empresa ?? (nombresConocidos[0] || FONDO.nombre), required: true, lista: nombresConocidos.length ? nombresConocidos : [FONDO.nombre] },
+      { name: 'ticker', label: 'ISIN', value: o?.ticker ?? (nombresConocidos.length ? codigoDe(nombresConocidos[0]) : FONDO.isin), placeholder: FONDO.isin },
+      { name: 'fecha', label: 'Fecha de la aportación', type: 'date', value: o?.fecha || hoyISO(), required: true },
+      { name: 'importe', label: 'Dinero aportado (€)', type: 'number', step: 'any', value: o?.importe, required: true },
+      { name: 'precio', label: 'Valor liquidativo (€ por participación)', type: 'number', step: 'any', value: o?.precio, required: true },
+      { name: 'acciones', label: 'Participaciones · opcional', type: 'number', step: 'any', value: o?.acciones, placeholder: 'Si lo dejas vacío: dinero ÷ valor liquidativo' },
+      campoCuenta('compra'),
+      { type: 'info', id: 'calc-op', label: '' },
+    ] : [
+      { name: 'empresa', label: 'Compañía', value: o?.empresa, required: true, placeholder: 'Nvidia', lista: nombresConocidos },
+      { name: 'ticker', label: 'Ticker (opcional)', value: o?.ticker, placeholder: 'NVDA' },
+      { name: 'fecha', label: 'Fecha', type: 'date', value: o?.fecha || hoyISO(), required: true },
+      { name: 'importe', label: 'Dinero invertido (€, con comisiones)', type: 'number', step: 'any', value: o?.importe, required: true },
+      { name: 'acciones', label: 'Número de acciones', type: 'number', step: 'any', value: o?.acciones, required: true },
+      { name: 'precio', label: 'Precio de compra por acción (€)', type: 'number', step: 'any', value: o?.precio, required: true },
+      campoCuenta('compra'),
+      { type: 'info', id: 'calc-op', label: '' },
+    ];
+  } else {
+    const opciones = sin.abiertas.map(e => e.empresa);
+    if (o && !opciones.some(n => n.toLowerCase() === o.empresa.trim().toLowerCase())) opciones.push(o.empresa.trim());
+    const inicial = o?.empresa.trim() || opciones[0] || '';
+    campos = [
+      { name: 'empresa', label: V.quien, type: 'select', value: inicial, options: opciones.map(n => ({ value: n, text: n })) },
+      { name: 'fecha', label: `Fecha ${esFondo ? 'del reembolso' : 'de venta'}`, type: 'date', value: o?.fecha || hoyISO(), required: true },
+      { name: 'acciones', label: esFondo ? 'Participaciones que reembolsas' : 'Número de acciones vendidas', type: 'number', step: 'any', value: o?.acciones ?? tengoDe(inicial), required: true },
+      { name: 'precio', label: esFondo ? 'Valor liquidativo (€ por participación)' : 'Precio de venta por acción (€)', type: 'number', step: 'any', value: o?.precio, required: true },
+      { name: 'importe', label: 'Dinero recibido (€, ya sin comisiones) · opcional', type: 'number', step: 'any', value: o?.importe,
+        placeholder: `Si lo dejas vacío: ${V.precio} × ${V.unidad}` },
+      campoCuenta('venta'),
+      { type: 'info', id: 'calc-op', label: '' },
+    ];
+  }
+
+  function campoCuenta(t) {
+    const porDefecto = nueva ? ((esFondo ? cuentaSabadell() : cuentaRevolut())?.id ?? '') : (o.cuenta_id ?? '');
+    return { name: 'cuenta_id', label: t === 'compra' ? 'El dinero sale de' : 'El dinero entra en', type: 'select', value: porDefecto,
+      options: [...state.cuentas.map(c => ({ value: c.id, text: `${c.entidad} · ${c.nombre}` })),
+        { value: '', text: t === 'compra' ? `No descontar de ninguna cuenta (${V.compra} antigua)` : `No sumar a ninguna cuenta (${V.venta} antiguo)` }] };
+  }
+  // cómo quedará el saldo de la cuenta elegida tras guardar
+  function saldoTras(d) {
+    const c = state.cuentas.find(x => x.id === d.cuenta_id);
+    if (!c) return '';
+    let saldo = Number(c.saldo);
+    if (o && o.cuenta_id === c.id) saldo += o.tipo === 'compra' ? Number(o.importe) : -Number(o.importe);   // deshacer la versión anterior
+    if (isFinite(d.importe)) saldo += tipo === 'compra' ? -d.importe : d.importe;
+    return `<br>${esc(c.nombre)} pasará a <b class="${saldo < 0 ? 'neg' : ''}">${eur(saldo)}</b>${saldo < 0 ? ` ⚠️ no te llega el dinero (si es una ${V.compra} antigua, elige «No descontar»)` : ''}.`;
+  }
+  // fondo: variación del valor liquidativo respecto a la aportación anterior
+  function variacionVL(d) {
+    const previas = resto.filter(x => x.tipo === 'compra' && x.empresa.trim().toLowerCase() === d.empresa.toLowerCase() && x.fecha <= d.fecha)
+      .sort((a, b) => (a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : a.id - b.id));
+    const ant = previas.at(-1);
+    if (!ant || !(d.precio > 0)) return '';
+    const v = d.precio / Number(ant.precio) - 1;
+    return `<br>Valor liquidativo <b class="${clase(v)}">${conSigno(v, pct1)}</b> respecto a tu aportación del ${fechaCorta(ant.fecha)} (${fmtPrecio.format(ant.precio)}).`;
+  }
+
+  let empresaAnterior = null;
+  abrirFormulario({
+    titulo: `${nueva ? (esFondo && tipo === 'venta' ? 'Nuevo' : 'Nueva') : 'Editar'} ${tipo === 'compra' ? V.compra : V.venta}`,
+    campos,
+    alCambiar: form => {
+      const d = leer(form);
+      const info = $('#calc-op', form);
+      if (tipo === 'compra') {
+        if (form.ticker && !form.ticker.value && d.empresa) form.ticker.placeholder = codigoDe(d.empresa) || (esFondo ? FONDO.isin : 'NVDA');
+        const real = d.precio * d.acciones;
+        if (!(isFinite(real) && d.importe > 0)) { info.innerHTML = 'Rellena los datos para ver el cálculo.'; return; }
+        info.innerHTML = (esFondo
+          ? `Participaciones: <b>${fmtAcc.format(d.acciones)}</b>${Math.abs(d.importe - real) > 0.005 ? ` · Comisión: <b>${eur(d.importe - real)}</b>` : ' · sin comisiones'}` + variacionVL(d)
+          : `Dinero real: <b>${eur(real)}</b> · Comisión: <b>${eur(d.importe - real)}</b> (${pct1((d.importe - real) / d.importe)})`) + saldoTras(d);
+        return;
+      }
+      const tengo = tengoDe(d.empresa);
+      if (empresaAnterior !== null && empresaAnterior !== d.empresa) { form.acciones.value = +tengo.toFixed(8); d.acciones = tengo; }
+      empresaAnterior = d.empresa;
+      if (!(d.acciones > 0 && d.precio >= 0 && isFinite(d.importe))) { info.innerHTML = `Tienes <b>${fmtAcc.format(tengo)}</b> ${V.unidad} de ${esc(d.empresa)}.`; return; }
+      const v = calcularCartera([...resto, d], hoyISO()).ventas.find(x => x.op._propuesta);
+      info.innerHTML = `Tienes <b>${fmtAcc.format(tengo)}</b> ${V.unidad}.` + (v.faltan > 0
+        ? ` <span class="neg">⚠️ En esa fecha no tenías tantas ${V.unidad}.</span>`
+        : `<br>Te costaron <b>${eur(v.coste)}</b> · Comisión: <b>${eur(v.comision)}</b><br>
+           Resultado: <b class="${clase(v.ganancia)}">${conSigno(v.ganancia)} (${conSigno(v.rentabilidad, pct1)})</b> en ${tiempo(v.dias)}` + saldoTras(d));
+    },
+    onGuardar: async () => {
+      const d = leer($('#modal form'));
+      if (!d.empresa) { toast(`Escribe ${esFondo ? 'el fondo' : 'la compañía'}`, true); return false; }
+      if (!(d.acciones > 0) || !(d.precio >= 0) || !(d.importe >= 0)) { toast('Revisa los números', true); return false; }
+      if (tipo === 'compra' && !d.ticker) d.ticker = codigoDe(d.empresa) || null;
+      // ¿alguna venta se queda con más acciones de las que había?
+      const prueba = calcularCartera([...resto, d], hoyISO());
+      if (prueba.errores.length) { const v = prueba.errores[0];
+        toast(`El ${fechaCorta(v.fecha)} ${esFondo ? 'reembolsas' : 'vendes'} ${fmtAcc.format(v.acciones)} ${V.unidad} de ${v.empresa}, pero te faltarían ${fmtAcc.format(v.faltan)}.`, true); return false; }
+      const fila = { clase: claseOp, empresa: d.empresa, ticker: tipo === 'compra' ? d.ticker : (codigoDe(d.empresa) || null), tipo, fecha: d.fecha,
+        acciones: Math.round(d.acciones * 1e8) / 1e8, precio: d.precio, importe: Math.round(d.importe * 100) / 100, cuenta_id: d.cuenta_id,
+        ...(nueva ? {} : { notas: o.notas?.startsWith('Apuntada sola') ? null : o.notas }) };
+      const { error } = nueva ? await sb.from('operaciones').insert(fila) : await sb.from('operaciones').update(fila).eq('id', o.id);
+      if (fallo(error)) return false;
+      const c = state.cuentas.find(x => x.id === d.cuenta_id);
+      toast(`${tipo === 'compra' ? V.Compra : V.Venta} guardad${tipo === 'venta' && esFondo ? 'o' : 'a'}${c ? ` · ${c.nombre} actualizado` : ''}`);
+    },
+    onBorrar: nueva ? null : async () => {
+      const prueba = calcularCartera(resto, hoyISO());
+      if (prueba.errores.length) { toast(`No puedes borrar esta ${V.compra}: ${esFondo ? 'algún reembolso' : 'alguna venta'} posterior se quedaría sin ${V.unidad}. Borra ${esFondo ? 'ese reembolso' : 'esa venta'} antes.`, true); return false; }
+      return !fallo((await sb.from('operaciones').delete().eq('id', o.id)).error);
+    },
+  });
+}
+
+function formPrecio(p) {
+  if (!p) return;
+  const esFondo = p.esFondo;
+  abrirFormulario({
+    titulo: `${esFondo ? 'Valor liquidativo' : 'Precio actual'} de ${esc(p.empresa)}`,
+    campos: [
+      { name: 'precio', label: esFondo ? 'Valor liquidativo de hoy (€ por participación)' : 'Precio por acción hoy (€)', type: 'number', step: 'any', value: p.precioActual ?? '', required: true },
+      { type: 'info', label: `Míralo en ${esFondo ? 'MyInvestor' : 'Revolut'}. Sirve para saber cuánto vale hoy lo que tienes y para el recuento del Patrimonio.` },
+    ],
+    onGuardar: async d => {
+      const precio = num(d.precio);
+      if (!(precio >= 0)) { toast('Escribe un precio válido', true); return false; }
+      const { error } = await sb.from('cotizaciones').upsert({ user_id: state.user.id, empresa: p.clave, precio, actualizado: new Date().toISOString() }, { onConflict: 'user_id,empresa' });
+      if (fallo(error)) return false;
+      toast('Precio actualizado');
+    },
   });
 }
 
@@ -695,7 +1246,7 @@ document.addEventListener('click', async e => {
   const el = e.target.closest('[data-accion]'); if (!el) return;
   const id = Number(el.dataset.id);
   switch (el.dataset.accion) {
-    case 'ir': irA(el.dataset.vista); break;
+    case 'ir': if (el.dataset.vista === 'cartera') state.subCartera = 'acciones'; irA(el.dataset.vista); break;
     case 'mes': state.mes = sumarMes(state.mes, Number(el.dataset.n)); pintar(); break;
     case 'anio': state.anio += Number(el.dataset.n); pintar(); break;
     case 'trim': {
@@ -709,6 +1260,22 @@ document.addEventListener('click', async e => {
     case 'editar-cuenta': formCuenta(state.cuentas.find(c => c.id === id)); break;
     case 'nueva-inv': formInversion(); break;
     case 'editar-inv': formInversion(state.inversiones.find(i => i.id === id)); break;
+    case 'nueva-compra': formOperacion('compra', null, el.dataset.clase || 'accion'); break;
+    case 'nueva-venta': formOperacion('venta', null, el.dataset.clase || 'accion'); break;
+    case 'sub-cartera': state.subCartera = el.dataset.s; pintar(); break;
+    case 'editar-aportacion': formAportacionMensual(); break;
+    case 'actualizar-precios': {
+      el.disabled = true; el.textContent = 'Actualizando…';
+      const { data, error } = await sb.functions.invoke('actualizar-precios', { body: {} });
+      let msg = data?.error;
+      if (error && !msg) { try { msg = (await error.context?.json())?.error; } catch {} msg ||= error.message; }
+      if (msg) toast(msg, true);
+      else toast(`${data.actualizados.length} precio${data.actualizados.length === 1 ? '' : 's'} actualizado${data.actualizados.length === 1 ? '' : 's'}${data.errores?.length ? ` · ${data.errores.join(' · ')}` : ''}${data.sin_ticker?.length ? ` · sin ticker: ${data.sin_ticker.join(', ')}` : ''}`, !!data.errores?.length);
+      await recargar(); break;
+    }
+    case 'ver-fondo': state.subCartera = 'fondo'; irA('cartera'); break;
+    case 'editar-op': formOperacion(null, state.operaciones.find(o => o.id === id)); break;
+    case 'precio-actual': formPrecio(posicionesAbiertas()[Number(el.dataset.pos)]); break;
     case 'nueva-cat': formCategoria(); break;
     case 'editar-cat': formCategoria(cat(id)); break;
     case 'nueva-regla': formRegla(); break;
@@ -733,6 +1300,16 @@ document.addEventListener('click', async e => {
 });
 
 document.addEventListener('input', e => {
+  if (e.target.classList.contains('simular')) {
+    const p = posicionesAbiertas()[Number(e.target.dataset.pos)];
+    const precio = num(e.target.value), out = $(`#sim-${e.target.dataset.pos}`);
+    if (!p || !out) return;
+    if (!(precio >= 0)) { out.textContent = 'Escribe un precio para ver cuánto valdría tu posición.'; return; }
+    const r = simularPrecio(p, precio);
+    out.innerHTML = `Tu posición valdría <b>${eur(r.valor)}</b> (${conSigno(r.variacion, pct1)} sobre tu precio medio):
+      <b class="${clase(r.ganancia)}">${conSigno(r.ganancia)} (${conSigno(r.rentabilidad, pct1)})</b>, sin contar la comisión de venta.`;
+    return;
+  }
   if (e.target.id === 'buscar') {
     state.busqueda = e.target.value;
     const pos = e.target.selectionStart; pintar();
