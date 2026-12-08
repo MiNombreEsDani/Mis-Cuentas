@@ -1,14 +1,14 @@
 {
-  "name": "Mis Cuentas",
-  "short_name": "Mis Cuentas",
+  "name": "BUFFET",
+  "short_name": "BUFFET",
   "description": "Control de gastos, ingresos, inversiones y salud financiera",
   "lang": "es",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#f4f6f5",
-  "theme_color": "#1f8a4c",
+  "background_color": "#171C23",
+  "theme_color": "#171C23",
   "icons": [
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },

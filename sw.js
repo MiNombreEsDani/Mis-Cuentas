@@ -1,8 +1,8 @@
 // Service worker: permite instalar la app y abrirla rápido.
 // Los datos siempre se piden en directo a Supabase (no se guardan aquí).
-const VERSION = 'mis-cuentas-v15';
+const VERSION = 'buffet-v16';
 const ARCHIVOS = ['./', 'index.html', 'styles.css', 'app.js', 'cartera.js', 'revolut.js', 'config.js', 'vendor/supabase-2.119.0.js', 'manifest.webmanifest',
-  'icons/icon-192.png', 'icons/icon-512.png', 'icons/favicon.png'];
+  'icons/icon-192.png', 'icons/icon-512.png', 'icons/favicon.png', 'icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(ARCHIVOS)).then(() => self.skipWaiting()));

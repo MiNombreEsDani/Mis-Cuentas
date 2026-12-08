@@ -1,4 +1,4 @@
-# 📈 Mis Cuentas
+# BUFFET (antes «Mis Cuentas»)
 
 App personal para controlar gastos, ingresos, inversiones y **salud financiera**.
 Se sincroniza entre el móvil y el ordenador (Supabase) y registra sola los movimientos

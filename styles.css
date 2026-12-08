@@ -1,12 +1,20 @@
-/* ═════════════ MIS CUENTAS · estilos ═════════════ */
+/* ═════════════ BUFFET · estilos ═════════════ */
 :root {
+  /* Paleta BUFFET (guía del usuario, apartado 6) */
+  --marca: #2868E8;           /* azul eléctrico: acciones principales y navegación activa */
+  --superficie: #FFFFFF;      /* barra de navegación y tablas */
+  --boton-sec: #E9EEF4; --input: #FFFFFF; --borde-input: #D5DDE7;
+  --fila-sel: #E8F0FF; --modal: #FFFFFF; --tooltip: #18212D;
+  /* Provisionales hasta tener los apartados 1-5 de la guía (fondo, textos, semánticos, datos) */
+  --fondo: #F4F6F9; --tarjeta: #FFFFFF; --texto: #18212D; --suave: #5E6A7A; --borde: #E6EBF1;
   --verde: #1f8a4c; --verde-claro: #e7f5ec; --rojo: #d64545; --naranja: #e8933a; --azul: #2f7fd8;
-  --fondo: #f4f6f5; --tarjeta: #ffffff; --texto: #1d2723; --suave: #6b7872; --borde: #e3e8e5;
   --radio: 16px; --sombra: 0 1px 3px rgba(0,0,0,.06), 0 4px 14px rgba(0,0,0,.04);
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --fondo: #101513; --tarjeta: #19201d; --texto: #e8eeeb; --suave: #93a19a; --borde: #2a3430;
+  :root { --marca: #4D8DFF; --superficie: #171C23; --boton-sec: #202833; --input: #171C23; --borde-input: #35404E;
+          --fila-sel: #202F45; --modal: #202833; --tooltip: #303A48;
+          --fondo: #0F1318; --tarjeta: #171C23; --texto: #E6ECF3; --suave: #94A1B2; --borde: #29323E;
           --verde-claro: #16301f; --sombra: none; }
 }
 * { box-sizing: border-box; }
@@ -251,3 +259,31 @@ i.ing { background: var(--verde); } i.gas { background: var(--rojo); opacity: .8
 .tabla-import td small { color: var(--suave); }
 .tabla-import tr.repetida td { opacity: .45; }
 .cartera-botones + .btn { margin-bottom: 12px; }
+
+/* ═════════════ Paleta BUFFET aplicada a los componentes ═════════════ */
+.cabecera { background: var(--superficie); color: var(--texto); border-bottom: 1px solid var(--borde); }
+.marca span { letter-spacing: .08em; }
+.tabs button { color: var(--suave); }
+.tabs button.activo, .tabs button:hover { background: var(--fila-sel); color: var(--marca); }
+.btn-primario { background: var(--marca); color: #fff; }
+.btn-sec { background: var(--boton-sec); color: var(--texto); }
+@media (prefers-color-scheme: dark) { .btn-sec { color: var(--texto); } }
+.btn-icono:hover { background: var(--boton-sec); }
+.btn-enlace { color: var(--marca); }
+input, select, textarea { background: var(--input); border-color: var(--borde-input); }
+input:focus, select:focus, textarea:focus { outline-color: var(--marca); }
+.buscar { background: var(--input); }
+.barra-inferior { background: var(--superficie); }
+.barra-inferior button.activo { color: var(--marca); }
+.fab { background: var(--marca); box-shadow: 0 6px 18px rgba(40,104,232,.35); }
+.kpi.grande { background: var(--marca); }
+.kpi.grande small { color: rgba(255,255,255,.82); }
+.chip.activo { background: var(--marca); border-color: var(--marca); }
+.copiar:hover { border-color: var(--marca); }
+.modal, .login-caja { background: var(--modal); }
+.g-tip { background: var(--tooltip); color: #fff; border-color: transparent; }
+.g-tip b { color: #fff; }
+.tabla-escenarios, .tabla-import, .tabla-import th { background: var(--superficie); }
+.filas li[data-accion]:hover, .mov:hover { background: var(--fila-sel); }
+.pos-ico, .pos-n { background: var(--fila-sel); }
+.pos-n { color: var(--marca); }

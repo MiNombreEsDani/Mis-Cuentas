@@ -1526,7 +1526,7 @@ function exportarCSV() {
   const csv = '﻿' + filas.map(f => f.map(x => `"${String(x).replace(/"/g, '""')}"`).join(';')).join('\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-  a.download = `mis-cuentas-${claveMes(hoy)}.csv`; a.click();
+  a.download = `buffet-${claveMes(hoy)}.csv`; a.click();
 }
 
 // ─────────────────────────── acceso ───────────────────────────
