@@ -46,21 +46,23 @@ Deno.serve(async (req) => {
   if (!clave) return json({ error: 'Falta el secreto FINNHUB_KEY en Supabase (Edge Functions → Secrets).' }, 500);
 
   // ── Acciones que sigues teniendo (compras − ventas > 0) y con ticker
-  let q = admin.from('operaciones').select('user_id, empresa, ticker, tipo, acciones, fecha, id')
+  let q = admin.from('operaciones').select('user_id, empresa, ticker, tipo, acciones, fecha, id, moneda')
     .eq('clase', 'accion').order('fecha').order('id');
   if (soloUsuario) q = q.eq('user_id', soloUsuario);
   const { data: ops, error: e1 } = await q;
   if (e1) return json({ error: e1.message }, 500);
 
-  const posiciones = new Map<string, { user_id: string; empresa: string; ticker: string | null; acciones: number }>();
+  const posiciones = new Map<string, { user_id: string; empresa: string; ticker: string | null; acciones: number; moneda: string }>();
   for (const o of ops ?? []) {
     const k = `${o.user_id}|${o.empresa.trim().toLowerCase()}`;
-    const p = posiciones.get(k) ?? { user_id: o.user_id, empresa: o.empresa.trim().toLowerCase(), ticker: null, acciones: 0 };
+    const p = posiciones.get(k) ?? { user_id: o.user_id, empresa: o.empresa.trim().toLowerCase(), ticker: null, acciones: 0, moneda: 'USD' };
     if (o.ticker) p.ticker = o.ticker.trim().toUpperCase();
+    if (o.moneda) p.moneda = o.moneda;
     p.acciones += (o.tipo === 'compra' ? 1 : -1) * Number(o.acciones);
     posiciones.set(k, p);
   }
-  const abiertas = [...posiciones.values()].filter((p) => p.acciones > 1e-7);
+  // el plan gratuito de Finnhub solo tiene acciones de EE. UU. (en dólares)
+  const abiertas = [...posiciones.values()].filter((p) => p.acciones > 1e-7 && p.moneda === 'USD');
   const sinTicker = abiertas.filter((p) => !p.ticker).map((p) => p.empresa);
   const conTicker = abiertas.filter((p) => p.ticker);
   if (!conTicker.length) return json({ actualizados: [], sin_ticker: sinTicker, mensaje: 'No hay acciones con ticker.' });

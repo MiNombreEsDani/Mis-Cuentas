@@ -125,3 +125,9 @@ La Edge Function `supabase/functions/actualizar-precios` consulta en Finnhub (pl
 acciones que tienes, lo pasa a euros con el cambio del BCE (frankfurter.dev) y lo guarda. `pg_cron` la llama cada día laborable a las
 22:15 UTC, y en Cartera hay un botón «Actualizar precios». Cada precio queda en `precios_historial`, de donde salen los gráficos.
 La clave de Finnhub se guarda como secreto `FINNHUB_KEY` en Supabase (Edge Functions → Secrets), nunca en el código.
+
+## Importar el extracto de Revolut
+
+En Cartera → Acciones, el botón «📄 Importar extracto de Revolut (PDF)» lee el *Account Statement* que descargas de Revolut
+(se procesa en tu navegador con pdf.js; el PDF no se sube a ningún sitio). Saca compras, ventas, comisiones, splits y el precio
+de cada posición, enseña una vista previa y no repite las operaciones que ya tenías. Código: `revolut.js`.

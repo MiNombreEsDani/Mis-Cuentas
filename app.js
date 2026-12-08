@@ -562,6 +562,106 @@ function evolucion(ops) {
   return { valor, invertido };
 }
 
+// ─────────────────────────── importar el extracto de Revolut (PDF) ───────────────────────────
+const NOMBRES_CONOCIDOS = { TTWO: 'Take-Two Interactive' };   // empresas que ya no salen en las posiciones del extracto
+
+async function lineasDePDF(archivo) {
+  const pdfjs = await import('./vendor/pdfjs-4.10.38/pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdfjs-4.10.38/pdf.worker.min.mjs', location.href).href;
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(await archivo.arrayBuffer()) }).promise;
+  const lineas = [];
+  for (let n = 1; n <= doc.numPages; n++) {
+    const tc = await (await doc.getPage(n)).getTextContent();
+    const filas = new Map();                                  // agrupa los trozos de texto por altura (= una fila)
+    for (const it of tc.items) {
+      if (!it.str.trim()) continue;
+      const y = Math.round(it.transform[5]);
+      const k = [...filas.keys()].find(k => Math.abs(k - y) <= 2) ?? y;
+      if (!filas.has(k)) filas.set(k, []);
+      filas.get(k).push({ x: it.transform[4], s: it.str.trim() });
+    }
+    for (const y of [...filas.keys()].sort((a, b) => b - a)) lineas.push(filas.get(y).sort((a, b) => a.x - b.x).map(i => i.s).join(' '));
+  }
+  return lineas;
+}
+
+async function importarRevolut(archivo) {
+  toast('Leyendo el extracto…');
+  let r;
+  try {
+    const { leerExtractoRevolut } = await import('./revolut.js');
+    r = leerExtractoRevolut(await lineasDePDF(archivo));
+  } catch (e) {
+    console.error(e); toast('No he podido leer el PDF. ¿Es el extracto de cuenta de inversión de Revolut?', true); return;
+  }
+  if (!r.operaciones.length) { toast('No he encontrado compras ni ventas en ese PDF.', true); return; }
+
+  // nombre de cada empresa: el que ya usas en la app; si no, el del extracto
+  const acciones = state.operaciones.filter(o => !esOpFondo(o));
+  const nombreDe = tk => acciones.find(o => (o.ticker || '').toUpperCase() === tk)?.empresa.trim() || r.empresas[tk] || NOMBRES_CONOCIDOS[tk] || tk;
+  const clave = o => `${(o.ticker || '').toUpperCase()}|${o.fecha}|${o.tipo}|${Number(o.acciones).toFixed(6)}`;
+  const yaEstan = new Set(acciones.map(clave));
+  const filas = r.operaciones.map(o => ({ ...o, empresa: nombreDe(o.ticker), repetida: yaEstan.has(clave(o)) }))
+    .sort((a, b) => (a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : 0));
+  const nuevas = filas.filter(f => !f.repetida);
+  const div = r.dividendos.reduce((m, d) => ({ ...m, [d.moneda]: (m[d.moneda] || 0) + d.importe }), {});
+  const fmtTotales = obj => Object.entries(obj).map(([m, v]) => fmtMon(v, m)).join(' + ');
+
+  abrirFormulario({
+    titulo: 'Importar extracto de Revolut',
+    campos: [
+      { type: 'info', label: `Extracto del <b>${r.generado ? fechaCorta(r.generado) : '—'}</b>: ${filas.length} operaciones, <b>${nuevas.length} nuevas</b>${filas.length - nuevas.length ? ` y ${filas.length - nuevas.length} que ya tenías (no se repiten)` : ''}.` },
+      { type: 'info', label: `<div class="tabla-import"><table><thead><tr><th>Fecha</th><th>Empresa</th><th>Acciones</th><th>Precio · comisión</th></tr></thead><tbody>
+        ${filas.map(f => `<tr class="${f.repetida ? 'repetida' : ''}"><td>${f.tipo === 'compra' ? '🟢' : '🔴'} ${f.fecha.split('-').reverse().join('/')}</td>
+          <td>${esc(f.empresa)}${f.notas ? ' ✂️' : ''}<br><small>${esc(f.ticker)}${f.repetida ? ' · ya la tienes' : ''}</small></td>
+          <td>${fmtAcc.format(f.acciones)}</td><td>${fmtMon(f.precio, f.moneda)}<br><small>${fmtMon(f.comision, f.moneda)}</small></td></tr>`).join('')}
+      </tbody></table></div>` },
+      ...(filas.some(f => f.notas) ? [{ type: 'info', label: `✂️ ${esc(filas.find(f => f.notas).notas)} Las acciones y el precio ya están ajustados; el dinero invertido es el mismo.` }] : []),
+      { type: 'info', label: 'Se guardan <b>sin descontar</b> del efectivo de Revolut (ya estaban pagadas). Las de dólares se pasan a euros con el cambio del BCE de cada día.' },
+      { name: 'precios', label: `Poner también como precio actual el del extracto (${r.posiciones.length} empresas)`, type: 'checkbox', value: true },
+      ...(Object.keys(div).length ? [{ type: 'info', label: `💰 Dividendos cobrados: ${fmtTotales(div)} (${r.dividendos.length}). No se importan.` }] : []),
+      ...(Object.keys(r.efectivo).length ? [{ type: 'info', label: `💵 Sin invertir en tu cuenta de inversión de Revolut: <b>${fmtTotales(r.efectivo)}</b>.` }] : []),
+      ...(r.avisos.length ? [{ type: 'info', label: `⚠️ ${r.avisos.map(esc).join('<br>⚠️ ')}` }] : []),
+    ],
+    onGuardar: async d => {
+      if (!nuevas.length && !d.precios) { toast('No hay nada nuevo que importar'); return; }
+      // tipo de cambio del BCE de cada fecha (y de la fecha del extracto, para los precios)
+      const fechasUSD = [...new Set([...nuevas.filter(f => f.moneda === 'USD').map(f => f.fecha),
+        ...(d.precios && r.posiciones.some(p => p.moneda === 'USD') ? [r.generado] : [])])];
+      const fx = {};
+      for (const f of fechasUSD) {
+        fx[f] = await cambioEURporUSD(f);
+        if (!fx[f]) { toast(`No he podido obtener el cambio del dólar del ${fechaCorta(f)}. Prueba otra vez en un rato.`, true); return false; }
+      }
+      if (nuevas.length) {
+        const { error } = await sb.from('operaciones').insert(nuevas.map(f => ({
+          clase: 'accion', empresa: f.empresa, ticker: f.ticker, tipo: f.tipo, fecha: f.fecha,
+          acciones: f.acciones, precio: f.precio, comision: f.comision, importe: f.importe,
+          moneda: f.moneda, tipo_cambio: f.moneda === 'USD' ? fx[f.fecha] : 1, cuenta_id: null,
+          notas: f.notas || 'Importada del extracto de Revolut.',
+        })));
+        if (fallo(error)) return false;
+      }
+      if (d.precios && r.generado) {
+        const cuando = `${r.generado}T21:00:00Z`;
+        const filasPrecio = r.posiciones.map(p => ({ user_id: state.user.id, empresa: nombreDe(p.ticker).toLowerCase(),
+          precio: Math.round(p.precio * (p.moneda === 'USD' ? fx[r.generado] : 1) * 10000) / 10000,
+          moneda: p.moneda, precio_moneda: p.precio, actualizado: cuando }))
+          .filter(c => { const ya = state.cotizaciones.find(x => x.empresa === c.empresa); return !ya || ya.actualizado < cuando; });
+        if (filasPrecio.length) { const { error } = await sb.from('cotizaciones').upsert(filasPrecio, { onConflict: 'user_id,empresa' }); if (fallo(error)) return false; }
+      }
+      toast(`${nuevas.length} operaciones importadas`);
+    },
+  });
+}
+
+document.addEventListener('change', e => {
+  if (e.target.id !== 'archivo-revolut' || !e.target.files?.[0]) return;
+  const archivo = e.target.files[0];
+  e.target.value = '';
+  importarRevolut(archivo);
+});
+
 // ─────────────────────────── vista: cartera (acciones y fondo) ───────────────────────────
 // Todas las posiciones abiertas (acciones + fondo), para localizarlas por índice desde los botones
 function posicionesAbiertas() { return [...state.cartera.abiertas, ...state.fondo.abiertas]; }
@@ -582,7 +682,9 @@ function vInversion(c, esFondo) {
   const botones = `<div class="fila-botones cartera-botones">
       <button class="btn btn-primario" data-accion="nueva-compra" data-clase="${pre}">+ ${V.Compra}</button>
       <button class="btn btn-sec" data-accion="nueva-venta" data-clase="${pre}" ${c.abiertas.length ? '' : 'disabled'}>− ${V.Venta}</button>
-    </div>`;
+    </div>${esFondo ? '' : `
+    <button class="btn btn-sec ancho peq" data-accion="importar-revolut">📄 Importar extracto de Revolut (PDF)</button>
+    <input type="file" id="archivo-revolut" accept="application/pdf,.pdf" hidden>`}`;
   if (!c.empresas.length) return esFondo ? `
     <section class="tarjeta centro">
       <h2>🌍 ${FONDO.nombre}</h2>
@@ -1353,6 +1455,7 @@ document.addEventListener('click', async e => {
     case 'nueva-venta': formOperacion('venta', null, el.dataset.clase || 'accion'); break;
     case 'sub-cartera': state.subCartera = el.dataset.s; pintar(); break;
     case 'editar-aportacion': formAportacionMensual(); break;
+    case 'importar-revolut': $('#archivo-revolut')?.click(); break;
     case 'actualizar-precios': {
       el.disabled = true; el.textContent = 'Actualizando…';
       const { data, error } = await sb.functions.invoke('actualizar-precios', { body: {} });

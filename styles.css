@@ -242,3 +242,12 @@ i.ing { background: var(--verde); } i.gas { background: var(--rojo); opacity: .8
 .g-tip { position: absolute; top: 0; transform: translateX(-50%); background: var(--tarjeta); border: 1px solid var(--borde); box-shadow: var(--sombra);
   border-radius: 10px; padding: 6px 9px; font-size: .78rem; display: grid; gap: 2px; pointer-events: none; white-space: nowrap; z-index: 2; }
 .grafico-vacio { font-size: .85rem; }
+
+/* ── importar extracto ── */
+.tabla-import { max-height: 46vh; overflow: auto; border: 1px solid var(--borde); border-radius: 10px; }
+.tabla-import table { width: 100%; border-collapse: collapse; font-size: .78rem; font-variant-numeric: tabular-nums; }
+.tabla-import th { position: sticky; top: 0; background: var(--tarjeta); text-align: left; color: var(--suave); font-weight: 600; padding: 6px; border-bottom: 1px solid var(--borde); }
+.tabla-import td { padding: 5px 6px; border-bottom: 1px solid var(--borde); vertical-align: top; }
+.tabla-import td small { color: var(--suave); }
+.tabla-import tr.repetida td { opacity: .45; }
+.cartera-botones + .btn { margin-bottom: 12px; }
