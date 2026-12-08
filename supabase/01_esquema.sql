@@ -582,3 +582,32 @@ select cron.schedule('actualizar-precios', '15 22 * * 1-5', $c$
       'x-cron-secreto', (select decrypted_secret from vault.decrypted_secrets where name = 'cron_precios')),
     body := '{}'::jsonb, timeout_milliseconds := 30000)
 $c$);
+
+
+-- ═════════════════════════════════════════════════════════════
+--  Moneda, tipo de cambio y comisión de cada operación (acciones de EE. UU. en dólares)
+-- ═════════════════════════════════════════════════════════════
+alter table public.operaciones add column if not exists moneda text not null default 'EUR' check (moneda in ('EUR','USD'));
+alter table public.operaciones add column if not exists tipo_cambio numeric(12,6) not null default 1 check (tipo_cambio > 0);  -- € por 1 unidad
+alter table public.operaciones add column if not exists comision numeric(12,2) not null default 0 check (comision >= 0);         -- la pone el usuario
+-- importe = acciones × precio + comisión (compra) o − comisión (venta), en la moneda de la operación
+
+-- el saldo de la cuenta (en euros) se mueve con el importe pasado a euros
+create or replace function public.ajustar_saldo_operacion()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  if tg_op in ('UPDATE','DELETE') and old.cuenta_id is not null then
+    update public.cuentas set saldo = saldo + round(case when old.tipo = 'compra' then old.importe else -old.importe end * old.tipo_cambio, 2)
+    where id = old.cuenta_id;
+  end if;
+  if tg_op in ('INSERT','UPDATE') and new.cuenta_id is not null then
+    update public.cuentas set saldo = saldo - round(case when new.tipo = 'compra' then new.importe else -new.importe end * new.tipo_cambio, 2)
+    where id = new.cuenta_id;
+  end if;
+  return coalesce(new, old);
+end $$;
+revoke all on function public.ajustar_saldo_operacion() from public, anon, authenticated;
+
+-- precio actual también en su moneda original (los dólares que se ven en Revolut); `precio` sigue en euros
+alter table public.cotizaciones add column if not exists moneda text not null default 'EUR' check (moneda in ('EUR','USD'));
+alter table public.cotizaciones add column if not exists precio_moneda numeric(14,4);

@@ -201,10 +201,20 @@ async function cargarTodo() {
   for (const r of [perfil, categorias, cuentas, inversiones, reglas, operaciones, cotizaciones, historial]) if (fallo(r.error)) return;
   state.operaciones = operaciones.data; state.cotizaciones = cotizaciones.data; state.historial = historial.data;
   const precios = preciosActuales();
-  state.cartera = calcularCartera(state.operaciones.filter(o => !esOpFondo(o)), hoyISO(), precios);
-  state.fondo = calcularCartera(state.operaciones.filter(esOpFondo), hoyISO(), precios);
-  state.cartera.abiertas.forEach(p => (p.esFondo = false));
-  state.fondo.abiertas.forEach(p => (p.esFondo = true));
+  const acciones = state.operaciones.filter(o => !esOpFondo(o));
+  state.cartera = calcularCartera(acciones.map(enEUR), hoyISO(), precios);
+  state.fondo = calcularCartera(state.operaciones.filter(esOpFondo).map(enEUR), hoyISO(), precios);
+  // lo mismo en la moneda de cada compañía (para enseñar el precio medio en dólares)
+  const enMoneda = calcularCartera(acciones, hoyISO());
+  for (const p of state.cartera.abiertas) {
+    p.esFondo = false;
+    p.moneda = p.ops.at(-1)?._orig?.moneda || 'EUR';
+    p.precioMedioMoneda = enMoneda.abiertas.find(x => x.clave === p.clave)?.precioMedio ?? p.precioMedio;
+    const cot = state.cotizaciones.find(c => c.empresa === p.clave);
+    p.precioActualMoneda = cot?.precio_moneda != null && cot.moneda === p.moneda ? Number(cot.precio_moneda) : null;
+    p.fxActual = cot?.precio_moneda ? Number(cot.precio) / Number(cot.precio_moneda) : Number(p.ops.at(-1)?._orig?.tipo_cambio) || 1;
+  }
+  state.fondo.abiertas.forEach(p => { p.esFondo = true; p.moneda = 'EUR'; });
   state.perfil = perfil.data; state.categorias = categorias.data; state.cuentas = cuentas.data;
   state.inversiones = inversiones.data; state.reglas = reglas.data;
   // movimientos (paginado de 1000 en 1000)
@@ -619,7 +629,7 @@ function vInversion(c, esFondo) {
 
     <section class="tarjeta">
       <h2>Evolución</h2>
-      ${(() => { const ev = evolucion(state.operaciones.filter(o => esFondo ? esOpFondo(o) : !esOpFondo(o)));
+      ${(() => { const ev = evolucion(state.operaciones.filter(o => esFondo ? esOpFondo(o) : !esOpFondo(o)).map(enEUR));
         return graficoLineas(`evo-${pre}`, [
           { nombre: 'Lo que vale', color: 'var(--azul)', puntos: ev.valor },
           { nombre: esFondo ? 'Lo aportado' : 'Lo invertido', color: 'var(--suave)', puntos: ev.invertido, discontinua: true },
@@ -635,7 +645,7 @@ function vInversion(c, esFondo) {
       <h2>${esFondo ? 'Reembolsos' : 'Ventas realizadas'}</h2>
       ${c.ventas.length ? `<ul class="filas">${c.ventas.map(v => `
         <li data-accion="editar-op" data-id="${v.op.id}">
-          <span><b>${esc(v.empresa)}</b><small>${fechaCorta(v.fecha)} · ${fmtAcc.format(v.acciones)} ${esFondo ? 'part.' : 'acc.'} a ${fmtPrecio.format(v.precio)} · ${tiempo(v.dias)}</small>
+          <span><b>${esc(v.empresa)}</b><small>${fechaCorta(v.fecha)} · ${fmtAcc.format(v.acciones)} ${esFondo ? 'part.' : 'acc.'} a ${fmtMon(v.op._orig?.precio ?? v.precio, v.op._orig?.moneda || 'EUR')} · ${tiempo(v.dias)}</small>
             <small>Te costaron ${eur(v.coste)} · recibiste ${eur(v.recibido)}</small></span>
           <span class="der"><b class="${clase(v.ganancia)}">${conSigno(v.ganancia)}</b><small class="${clase(v.ganancia)}">${conSigno(v.rentabilidad, pct1)}</small></span>
         </li>`).join('')}</ul>` : '<p class="vacio">Aún no has vendido ninguna acción.</p>'}
@@ -699,32 +709,33 @@ function posicionHTML(p, esFondo = false) {
     <summary>
       <span class="pos-ico">${V.ico}</span>
       <span class="mov-txt"><b>${esc(p.empresa)}${p.ticker ? ` <small>${esc(p.ticker)}</small>` : ''}</b>
-        <small>${fmtAcc.format(p.acciones)} ${V.unidad} · ${esFondo ? 'VL medio' : 'precio medio'} ${fmtPrecio.format(p.precioMedio)}</small></span>
+        <small>${fmtAcc.format(p.acciones)} ${V.unidad} · ${esFondo ? 'VL medio' : 'precio medio'} ${p.moneda !== 'EUR' ? fmtMon(p.precioMedioMoneda, p.moneda) : fmtPrecio.format(p.precioMedio)}</small></span>
       <span class="der"><b>${eur(p.valor)}</b>${p.precioActual !== null ? `<small class="${clase(p.latente)}">${conSigno(p.latente)} (${conSigno(p.invertido ? p.latente / p.invertido : NaN, pct1)})</small>` : '<small>a precio de compra</small>'}</span>
     </summary>
     <div class="pos-cuerpo">
       <div class="datos">
         <div><small>${esFondo ? 'Total aportado' : 'Total invertido'}</small><b>${eur(p.invertido)}</b></div>
         <div><small>${esFondo ? 'Participaciones' : 'Nº de acciones'}</small><b>${fmtAcc.format(p.acciones)}</b></div>
-        <div><small>${esFondo ? 'Valor liquidativo medio' : 'Precio de compra medio'}</small><b>${fmtPrecio.format(p.precioMedio)}</b></div>
+        <div><small>${esFondo ? 'Valor liquidativo medio' : 'Precio de compra medio'}</small><b>${p.moneda !== 'EUR' ? `${fmtMon(p.precioMedioMoneda, p.moneda)} <small>(${fmtPrecio.format(p.precioMedio)})</small>` : fmtPrecio.format(p.precioMedio)}</b></div>
         <div><small>Comisiones</small><b>${eur(p.comisionesAbiertas)} <small>(${pct1(p.invertido ? p.comisionesAbiertas / p.invertido : NaN)})</small></b></div>
         <div><small>${esFondo ? 'Nº de aportaciones' : 'Dinero real'}</small><b>${esFondo ? compras.length : eur(p.real)}</b></div>
         <div><small>Tiempo transcurrido</small><b>${tiempo(p.dias)}</b></div>
         <div class="dato-ancho"><small>${esFondo ? 'Valor liquidativo actual' : 'Precio actual'}</small>
-          <b>${p.precioActual !== null ? `${fmtPrecio.format(p.precioActual)} <small>(${hace(p.precioFecha)})</small>` : '—'}</b>
+          <b>${p.precioActual !== null ? `${p.precioActualMoneda != null ? `${fmtMon(p.precioActualMoneda, p.moneda)} · ` : ''}${fmtPrecio.format(p.precioActual)} <small>(${hace(p.precioFecha)})</small>` : '—'}</b>
           ${p.precioActual !== null ? `<small>Valor ${eur(p.valor)} · sin ${esFondo ? 'reembolsar' : 'vender'}: <span class="${clase(p.latente)}">${conSigno(p.latente)}</span></small>` : ''}
           <button class="btn btn-sec peq" data-accion="precio-actual" data-pos="${i}">Actualizar precio</button></div>
       </div>
 
       <h3>${esFondo ? 'Aportaciones y reembolsos' : 'Operaciones'}</h3>
-      <ul class="filas peq">${[...p.ops].reverse().map(o => {
-        const com = o.tipo === 'compra' ? o.importe - o.precio * o.acciones : o.precio * o.acciones - o.importe;
-        const vv = esFondo && o.tipo === 'compra' ? varVL(o) : null;
+      <ul class="filas peq">${[...p.ops].reverse().map(oe => {
+        const o = oe._orig || oe, m = o.moneda || 'EUR';
+        const com = Number(o.comision) || 0;
+        const vv = esFondo && o.tipo === 'compra' ? varVL(oe) : null;
         return `<li data-accion="editar-op" data-id="${o.id}">
           <span><b>${o.tipo === 'compra' ? `🟢 ${V.Compra}` : `🔴 ${V.Venta}`} · ${fechaCorta(o.fecha)}</b>
-            <small>${fmtAcc.format(o.acciones)} ${esFondo ? 'part.' : 'acc.'} a ${fmtPrecio.format(o.precio)}${vv !== null ? ` · <span class="${clase(vv)}">${conSigno(vv, pct1)} vs anterior</span>` : ''}${Math.abs(com) > 0.005 || !esFondo ? ` · comisión ${eur(com)}` : ''}</small>
+            <small>${fmtAcc.format(o.acciones)} ${esFondo ? 'part.' : 'acc.'} a ${fmtMon(o.precio, m)}${vv !== null ? ` · <span class="${clase(vv)}">${conSigno(vv, pct1)} vs anterior</span>` : ''}${com > 0.005 || !esFondo ? ` · comisión ${fmtMon(com, m)}` : ''}${m !== 'EUR' ? ` · cambio ${Number(o.tipo_cambio).toLocaleString('es-ES', { maximumFractionDigits: 4 })} €/$` : ''}</small>
             ${o.notas ? `<small class="nota-op">${o.notas.startsWith('Apuntada sola') ? '🔔 ' : ''}${esc(o.notas)}</small>` : ''}</span>
-          <b>${eur(o.importe)}</b></li>`; }).join('')}</ul>
+          <span class="der"><b>${fmtMon(o.importe, m)}</b>${m !== 'EUR' ? `<small>${eur(oe.importe)}</small>` : ''}</span></li>`; }).join('')}</ul>
 
       <h3>${esFondo ? 'Valor liquidativo' : 'Precio'}</h3>
       ${(() => { const h = historialDe(p.clave);
@@ -736,7 +747,7 @@ function posicionHTML(p, esFondo = false) {
 
       <h3>¿Y si ${esFondo ? 'el valor liquidativo llega a' : 'cotiza a'}…?</h3>
       <div class="simular-caja">
-        <input type="number" step="any" min="0" inputmode="decimal" class="simular" data-pos="${i}" placeholder="${esFondo ? 'Valor liquidativo (€)' : 'Precio por acción (€)'}">
+        <input type="number" step="any" min="0" inputmode="decimal" class="simular" data-pos="${i}" placeholder="${esFondo ? 'Valor liquidativo (€)' : `Precio por acción (${SIMBOLO[p.moneda] || '€'})`}">
         <p class="ayuda simular-res" id="sim-${i}">Escribe un precio para ver cuánto valdría tu posición.</p>
       </div>
 
@@ -747,7 +758,7 @@ function posicionHTML(p, esFondo = false) {
           <td class="${clase(v)}">${conSigno(v, pct1)}</td><td>${fmtPrecio.format(e.precio)}</td><td>${eur(e.valor)}</td>
           <td class="${clase(e.ganancia)}">${conSigno(e.ganancia)}</td></tr>`; }).join('')}</tbody>
       </table>
-      <p class="ayuda">${esFondo ? 'Respecto a tu valor liquidativo medio.' : 'Sin contar la comisión que pagarías al vender.'}</p>
+      <p class="ayuda">${esFondo ? 'Respecto a tu valor liquidativo medio.' : `En euros, sin contar la comisión que pagarías al vender${p.moneda !== 'EUR' ? ' ni cambios del dólar' : ''}.`}</p>
     </div>
   </details>`;
 }
@@ -897,7 +908,7 @@ function abrirFormulario({ titulo, campos, onGuardar, onBorrar, alCambiar }) {
     if (!confirm('¿Seguro que quieres borrarlo?')) return;
     if (await onBorrar() !== false) { dlg.close(); await recargar(); }
   };
-  if (alCambiar) { form.addEventListener('change', () => alCambiar(form)); alCambiar(form); }
+  if (alCambiar) { form.addEventListener('change', () => alCambiar(form)); form.addEventListener('input', () => alCambiar(form)); alCambiar(form); }
   dlg.showModal();
 }
 
@@ -1021,8 +1032,32 @@ function vocab(esFondo) {
 }
 const esOpFondo = o => o.clase === 'fondo';
 
+// Pasa una operación a euros (para los cálculos); guarda la original en _orig
+function enEUR(o) {
+  const fx = o.moneda && o.moneda !== 'EUR' ? Number(o.tipo_cambio) || 1 : 1;
+  return { ...o, precio: Number(o.precio) * fx, importe: Number(o.importe) * fx, _orig: o._orig || o };
+}
+const SIMBOLO = { EUR: '€', USD: '$' };
+function fmtMon(n, moneda = 'EUR') {
+  return moneda === 'EUR' ? fmtPrecio.format(n)
+    : `${Number(n).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 4 })} ${SIMBOLO[moneda] || moneda}`;
+}
+// Euros por 1 dólar en una fecha (cambio oficial del BCE; si es festivo, el último día con dato)
+const CAMBIOS = new Map();
+async function cambioEURporUSD(fecha) {
+  const f = !fecha || fecha >= hoyISO() ? 'latest' : fecha;
+  if (CAMBIOS.has(f)) return CAMBIOS.get(f);
+  try {
+    const r = await fetch(`https://api.frankfurter.dev/v1/${f}?base=USD&symbols=EUR`);
+    const v = Math.round(Number((await r.json())?.rates?.EUR) * 1e6) / 1e6;
+    if (v > 0) { CAMBIOS.set(f, v); return v; }
+  } catch {}
+  return null;
+}
+
 // Compra/venta de acciones o aportación/reembolso del fondo.
 // tipo: 'compra' | 'venta'; o: operación existente (para editarla); clase: 'accion' | 'fondo'
+// Acciones: pones nº de acciones, precio y comisión (en dólares o euros) → la app calcula el dinero invertido.
 function formOperacion(tipo, o = null, claseOp = 'accion') {
   const nueva = !o;
   tipo = o?.tipo || tipo;
@@ -1031,22 +1066,42 @@ function formOperacion(tipo, o = null, claseOp = 'accion') {
   const V = vocab(esFondo);
   const mismas = state.operaciones.filter(x => (x.clase || 'accion') === claseOp);
   const resto = mismas.filter(x => x.id !== o?.id);                       // todas menos la que se edita
-  const sin = calcularCartera(resto, hoyISO());
+  const sin = calcularCartera(resto.map(enEUR), hoyISO());
   const nombresConocidos = [...new Set(mismas.map(x => x.empresa.trim()))].sort();
   const codigoDe = nombre => sin.empresas.find(e => e.clave === nombre.trim().toLowerCase())?.ticker || '';
   const tengoDe = nombre => sin.abiertas.find(e => e.clave === nombre.trim().toLowerCase())?.acciones || 0;
+  const monedaDe = nombre => [...mismas].reverse().find(x => x.empresa.trim().toLowerCase() === nombre.trim().toLowerCase())?.moneda;
 
   const leer = form => {
-    const precio = num(form.precio.value), importeTxt = form.importe.value;
+    const precio = num(form.precio.value);
     let acciones = num(form.acciones.value);
-    let importe = num(importeTxt);
-    // fondo: si no pones las participaciones, se calculan con dinero ÷ valor liquidativo
-    if (esFondo && tipo === 'compra' && form.acciones.value === '' && importe > 0 && precio > 0) acciones = importe / precio;
-    if (tipo === 'venta' && importeTxt === '') importe = precio * acciones;
+    const moneda = esFondo ? 'EUR' : form.moneda.value;
+    const tipo_cambio = moneda === 'EUR' ? 1 : num(form.tipo_cambio.value);
+    let importe, comision;
+    if (esFondo && tipo === 'compra') {
+      importe = num(form.importe.value);
+      // si no pones las participaciones, se calculan con dinero ÷ valor liquidativo
+      if (form.acciones.value === '' && importe > 0 && precio > 0) acciones = importe / precio;
+      comision = 0;
+    } else {
+      comision = form.comision.value === '' ? 0 : num(form.comision.value);
+      importe = Math.round((tipo === 'compra' ? acciones * precio + comision : acciones * precio - comision) * 100) / 100;
+    }
     return { id: o?.id, _propuesta: true, tipo, clase: claseOp, empresa: (form.empresa.value || '').trim(),
       ticker: form.ticker?.value.trim().toUpperCase() || null, fecha: form.fecha.value, acciones, precio, importe,
-      cuenta_id: form.cuenta_id.value ? Number(form.cuenta_id.value) : null };
+      comision, moneda, tipo_cambio, cuenta_id: form.cuenta_id.value ? Number(form.cuenta_id.value) : null };
   };
+
+  const monedaInicial = o?.moneda || (esFondo ? 'EUR' : 'USD');
+  const camposMoneda = esFondo ? [] : [
+    { name: 'moneda', label: 'Moneda del precio', type: 'select', value: monedaInicial,
+      options: [{ value: 'USD', text: '$ Dólares (acciones de EE. UU.)' }, { value: 'EUR', text: '€ Euros' }] },
+  ];
+  const campoCambio = esFondo ? [] : [
+    { name: 'tipo_cambio', label: 'Tipo de cambio (€ por 1 $)', type: 'number', step: 'any', value: o && o.moneda === 'USD' ? o.tipo_cambio : '',
+      placeholder: 'Se rellena solo con el cambio del BCE de ese día', clase: 'solo-usd' },
+  ];
+  const etiquetaMon = m => (m === 'EUR' ? '€' : '$');
 
   let campos;
   if (tipo === 'compra') {
@@ -1061,11 +1116,13 @@ function formOperacion(tipo, o = null, claseOp = 'accion') {
       { type: 'info', id: 'calc-op', label: '' },
     ] : [
       { name: 'empresa', label: 'Compañía', value: o?.empresa, required: true, placeholder: 'Nvidia', lista: nombresConocidos },
-      { name: 'ticker', label: 'Ticker (opcional)', value: o?.ticker, placeholder: 'NVDA' },
+      { name: 'ticker', label: 'Ticker (para los precios automáticos)', value: o?.ticker, placeholder: 'NVDA' },
       { name: 'fecha', label: 'Fecha', type: 'date', value: o?.fecha || hoyISO(), required: true },
-      { name: 'importe', label: 'Dinero invertido (€, con comisiones)', type: 'number', step: 'any', value: o?.importe, required: true },
+      ...camposMoneda,
       { name: 'acciones', label: 'Número de acciones', type: 'number', step: 'any', value: o?.acciones, required: true },
-      { name: 'precio', label: 'Precio de compra por acción (€)', type: 'number', step: 'any', value: o?.precio, required: true },
+      { name: 'precio', label: 'Precio de compra por acción', type: 'number', step: 'any', value: o?.precio, required: true },
+      { name: 'comision', label: 'Comisión', type: 'number', step: 'any', value: o?.comision ?? '', placeholder: '0' },
+      ...campoCambio,
       campoCuenta('compra'),
       { type: 'info', id: 'calc-op', label: '' },
     ];
@@ -1076,10 +1133,11 @@ function formOperacion(tipo, o = null, claseOp = 'accion') {
     campos = [
       { name: 'empresa', label: V.quien, type: 'select', value: inicial, options: opciones.map(n => ({ value: n, text: n })) },
       { name: 'fecha', label: `Fecha ${esFondo ? 'del reembolso' : 'de venta'}`, type: 'date', value: o?.fecha || hoyISO(), required: true },
+      ...(esFondo ? [] : [{ ...camposMoneda[0], value: o?.moneda || monedaDe(inicial) || 'USD' }]),
       { name: 'acciones', label: esFondo ? 'Participaciones que reembolsas' : 'Número de acciones vendidas', type: 'number', step: 'any', value: o?.acciones ?? tengoDe(inicial), required: true },
-      { name: 'precio', label: esFondo ? 'Valor liquidativo (€ por participación)' : 'Precio de venta por acción (€)', type: 'number', step: 'any', value: o?.precio, required: true },
-      { name: 'importe', label: 'Dinero recibido (€, ya sin comisiones) · opcional', type: 'number', step: 'any', value: o?.importe,
-        placeholder: `Si lo dejas vacío: ${V.precio} × ${V.unidad}` },
+      { name: 'precio', label: esFondo ? 'Valor liquidativo (€ por participación)' : 'Precio de venta por acción', type: 'number', step: 'any', value: o?.precio, required: true },
+      { name: 'comision', label: 'Comisión', type: 'number', step: 'any', value: o?.comision ?? '', placeholder: '0' },
+      ...campoCambio,
       campoCuenta('venta'),
       { type: 'info', id: 'calc-op', label: '' },
     ];
@@ -1091,13 +1149,13 @@ function formOperacion(tipo, o = null, claseOp = 'accion') {
       options: [...state.cuentas.map(c => ({ value: c.id, text: `${c.entidad} · ${c.nombre}` })),
         { value: '', text: t === 'compra' ? `No descontar de ninguna cuenta (${V.compra} antigua)` : `No sumar a ninguna cuenta (${V.venta} antiguo)` }] };
   }
-  // cómo quedará el saldo de la cuenta elegida tras guardar
+  // cómo quedará el saldo (en euros) de la cuenta elegida tras guardar
   function saldoTras(d) {
     const c = state.cuentas.find(x => x.id === d.cuenta_id);
     if (!c) return '';
     let saldo = Number(c.saldo);
-    if (o && o.cuenta_id === c.id) saldo += o.tipo === 'compra' ? Number(o.importe) : -Number(o.importe);   // deshacer la versión anterior
-    if (isFinite(d.importe)) saldo += tipo === 'compra' ? -d.importe : d.importe;
+    if (o && o.cuenta_id === c.id) saldo += (o.tipo === 'compra' ? 1 : -1) * Number(o.importe) * (Number(o.tipo_cambio) || 1);   // deshacer la versión anterior
+    if (isFinite(d.importe) && d.tipo_cambio > 0) saldo += (tipo === 'compra' ? -1 : 1) * d.importe * d.tipo_cambio;
     return `<br>${esc(c.nombre)} pasará a <b class="${saldo < 0 ? 'neg' : ''}">${eur(saldo)}</b>${saldo < 0 ? ` ⚠️ no te llega el dinero (si es una ${V.compra} antigua, elige «No descontar»)` : ''}.`;
   }
   // fondo: variación del valor liquidativo respecto a la aportación anterior
@@ -1109,44 +1167,65 @@ function formOperacion(tipo, o = null, claseOp = 'accion') {
     const v = d.precio / Number(ant.precio) - 1;
     return `<br>Valor liquidativo <b class="${clase(v)}">${conSigno(v, pct1)}</b> respecto a tu aportación del ${fechaCorta(ant.fecha)} (${fmtPrecio.format(ant.precio)}).`;
   }
+  const enEuros = d => (d.moneda === 'EUR' ? '' : d.tipo_cambio > 0 ? ` = <b>${eur(d.importe * d.tipo_cambio)}</b>` : ' (falta el tipo de cambio)');
 
-  let empresaAnterior = null;
+  let empresaAnterior = null, fxAuto = null, fxFecha = null;
   abrirFormulario({
     titulo: `${nueva ? (esFondo && tipo === 'venta' ? 'Nuevo' : 'Nueva') : 'Editar'} ${tipo === 'compra' ? V.compra : V.venta}`,
     campos,
     alCambiar: form => {
+      if (!esFondo) {
+        const usd = form.moneda.value === 'USD';
+        form.tipo_cambio.closest('label').hidden = !usd;
+        const s = etiquetaMon(form.moneda.value);
+        form.precio.previousSibling.textContent = `${tipo === 'compra' ? 'Precio de compra' : 'Precio de venta'} por acción (${s})`;
+        form.comision.previousSibling.textContent = `Comisión (${s})`;
+        // cambio del BCE de ese día, salvo que lo hayas escrito tú
+        if (usd && form.fecha.value && form.fecha.value !== fxFecha && (form.tipo_cambio.value === '' || num(form.tipo_cambio.value) === fxAuto)) {
+          fxFecha = form.fecha.value;
+          cambioEURporUSD(fxFecha).then(v => {
+            if (v && (form.tipo_cambio.value === '' || num(form.tipo_cambio.value) === fxAuto)) {
+              fxAuto = v; form.tipo_cambio.value = v; form.dispatchEvent(new Event('change'));
+            } else if (!v) form.tipo_cambio.placeholder = 'No he podido obtenerlo: escríbelo (lo ves en Revolut)';
+          });
+        }
+      }
       const d = leer(form);
       const info = $('#calc-op', form);
       if (tipo === 'compra') {
         if (form.ticker && !form.ticker.value && d.empresa) form.ticker.placeholder = codigoDe(d.empresa) || (esFondo ? FONDO.isin : 'NVDA');
-        const real = d.precio * d.acciones;
-        if (!(isFinite(real) && d.importe > 0)) { info.innerHTML = 'Rellena los datos para ver el cálculo.'; return; }
+        if (!(d.acciones > 0 && d.precio > 0)) { info.innerHTML = 'Rellena los datos para ver el cálculo.'; return; }
         info.innerHTML = (esFondo
-          ? `Participaciones: <b>${fmtAcc.format(d.acciones)}</b>${Math.abs(d.importe - real) > 0.005 ? ` · Comisión: <b>${eur(d.importe - real)}</b>` : ' · sin comisiones'}` + variacionVL(d)
-          : `Dinero real: <b>${eur(real)}</b> · Comisión: <b>${eur(d.importe - real)}</b> (${pct1((d.importe - real) / d.importe)})`) + saldoTras(d);
+          ? `Participaciones: <b>${fmtAcc.format(d.acciones)}</b>` + variacionVL(d)
+          : `Dinero invertido: <b>${fmtMon(d.importe, d.moneda)}</b>${enEuros(d)}`
+            + (d.comision > 0 ? ` · comisión ${fmtMon(d.comision, d.moneda)} (${pct1(d.comision / d.importe)})` : ' · sin comisión')) + saldoTras(d);
         return;
       }
       const tengo = tengoDe(d.empresa);
-      if (empresaAnterior !== null && empresaAnterior !== d.empresa) { form.acciones.value = +tengo.toFixed(8); d.acciones = tengo; }
+      if (empresaAnterior !== null && empresaAnterior !== d.empresa) {
+        form.acciones.value = +tengo.toFixed(8); d.acciones = tengo;
+        if (!esFondo && monedaDe(d.empresa)) form.moneda.value = monedaDe(d.empresa);
+      }
       empresaAnterior = d.empresa;
-      if (!(d.acciones > 0 && d.precio >= 0 && isFinite(d.importe))) { info.innerHTML = `Tienes <b>${fmtAcc.format(tengo)}</b> ${V.unidad} de ${esc(d.empresa)}.`; return; }
-      const v = calcularCartera([...resto, d], hoyISO()).ventas.find(x => x.op._propuesta);
-      info.innerHTML = `Tienes <b>${fmtAcc.format(tengo)}</b> ${V.unidad}.` + (v.faltan > 0
+      if (!(d.acciones > 0 && d.precio >= 0 && isFinite(d.importe) && d.tipo_cambio > 0)) { info.innerHTML = `Tienes <b>${fmtAcc.format(tengo)}</b> ${V.unidad} de ${esc(d.empresa)}.`; return; }
+      const v = calcularCartera([...resto.map(enEUR), enEUR(d)], hoyISO()).ventas.find(x => x.op._propuesta);
+      info.innerHTML = `Tienes <b>${fmtAcc.format(tengo)}</b> ${V.unidad}. Recibes <b>${fmtMon(d.importe, d.moneda)}</b>${enEuros(d)}.` + (v.faltan > 0
         ? ` <span class="neg">⚠️ En esa fecha no tenías tantas ${V.unidad}.</span>`
-        : `<br>Te costaron <b>${eur(v.coste)}</b> · Comisión: <b>${eur(v.comision)}</b><br>
-           Resultado: <b class="${clase(v.ganancia)}">${conSigno(v.ganancia)} (${conSigno(v.rentabilidad, pct1)})</b> en ${tiempo(v.dias)}` + saldoTras(d));
+        : `<br>Te costaron <b>${eur(v.coste)}</b> · Resultado: <b class="${clase(v.ganancia)}">${conSigno(v.ganancia)} (${conSigno(v.rentabilidad, pct1)})</b> en ${tiempo(v.dias)}` + saldoTras(d));
     },
     onGuardar: async () => {
       const d = leer($('#modal form'));
       if (!d.empresa) { toast(`Escribe ${esFondo ? 'el fondo' : 'la compañía'}`, true); return false; }
-      if (!(d.acciones > 0) || !(d.precio >= 0) || !(d.importe >= 0)) { toast('Revisa los números', true); return false; }
+      if (!(d.acciones > 0) || !(d.precio >= 0) || !(d.comision >= 0) || !(d.importe >= 0)) { toast('Revisa los números', true); return false; }
+      if (!(d.tipo_cambio > 0)) { toast('Falta el tipo de cambio (€ por 1 $)', true); return false; }
       if (tipo === 'compra' && !d.ticker) d.ticker = codigoDe(d.empresa) || null;
       // ¿alguna venta se queda con más acciones de las que había?
-      const prueba = calcularCartera([...resto, d], hoyISO());
+      const prueba = calcularCartera([...resto.map(enEUR), enEUR(d)], hoyISO());
       if (prueba.errores.length) { const v = prueba.errores[0];
         toast(`El ${fechaCorta(v.fecha)} ${esFondo ? 'reembolsas' : 'vendes'} ${fmtAcc.format(v.acciones)} ${V.unidad} de ${v.empresa}, pero te faltarían ${fmtAcc.format(v.faltan)}.`, true); return false; }
       const fila = { clase: claseOp, empresa: d.empresa, ticker: tipo === 'compra' ? d.ticker : (codigoDe(d.empresa) || null), tipo, fecha: d.fecha,
-        acciones: Math.round(d.acciones * 1e8) / 1e8, precio: d.precio, importe: Math.round(d.importe * 100) / 100, cuenta_id: d.cuenta_id,
+        acciones: Math.round(d.acciones * 1e8) / 1e8, precio: d.precio, comision: Math.round(d.comision * 100) / 100,
+        importe: Math.round(d.importe * 100) / 100, moneda: d.moneda, tipo_cambio: d.tipo_cambio, cuenta_id: d.cuenta_id,
         ...(nueva ? {} : { notas: o.notas?.startsWith('Apuntada sola') ? null : o.notas }) };
       const { error } = nueva ? await sb.from('operaciones').insert(fila) : await sb.from('operaciones').update(fila).eq('id', o.id);
       if (fallo(error)) return false;
@@ -1154,7 +1233,7 @@ function formOperacion(tipo, o = null, claseOp = 'accion') {
       toast(`${tipo === 'compra' ? V.Compra : V.Venta} guardad${tipo === 'venta' && esFondo ? 'o' : 'a'}${c ? ` · ${c.nombre} actualizado` : ''}`);
     },
     onBorrar: nueva ? null : async () => {
-      const prueba = calcularCartera(resto, hoyISO());
+      const prueba = calcularCartera(resto.map(enEUR), hoyISO());
       if (prueba.errores.length) { toast(`No puedes borrar esta ${V.compra}: ${esFondo ? 'algún reembolso' : 'alguna venta'} posterior se quedaría sin ${V.unidad}. Borra ${esFondo ? 'ese reembolso' : 'esa venta'} antes.`, true); return false; }
       return !fallo((await sb.from('operaciones').delete().eq('id', o.id)).error);
     },
@@ -1163,17 +1242,27 @@ function formOperacion(tipo, o = null, claseOp = 'accion') {
 
 function formPrecio(p) {
   if (!p) return;
-  const esFondo = p.esFondo;
+  const esFondo = p.esFondo, usd = p.moneda === 'USD';
   abrirFormulario({
     titulo: `${esFondo ? 'Valor liquidativo' : 'Precio actual'} de ${esc(p.empresa)}`,
     campos: [
-      { name: 'precio', label: esFondo ? 'Valor liquidativo de hoy (€ por participación)' : 'Precio por acción hoy (€)', type: 'number', step: 'any', value: p.precioActual ?? '', required: true },
-      { type: 'info', label: `Míralo en ${esFondo ? 'MyInvestor' : 'Revolut'}. Sirve para saber cuánto vale hoy lo que tienes y para el recuento del Patrimonio.` },
+      { name: 'precio', label: esFondo ? 'Valor liquidativo de hoy (€ por participación)' : `Precio por acción hoy (${usd ? '$' : '€'})`, type: 'number', step: 'any',
+        value: (usd ? p.precioActualMoneda : p.precioActual) ?? '', required: true },
+      ...(usd ? [{ name: 'tipo_cambio', label: 'Tipo de cambio (€ por 1 $)', type: 'number', step: 'any', value: '', placeholder: 'Se rellena solo con el cambio del BCE' }] : []),
+      { type: 'info', label: `Míralo en ${esFondo ? 'MyInvestor' : 'Revolut'}. Sirve para saber cuánto vale hoy lo que tienes y para el recuento del Patrimonio.${usd ? ' Si has puesto la clave de Finnhub, se actualiza solo cada día.' : ''}` },
     ],
+    alCambiar: form => {
+      if (usd && form.tipo_cambio.value === '' && !form.dataset.pedido) {
+        form.dataset.pedido = '1';
+        cambioEURporUSD().then(v => { if (v && form.tipo_cambio.value === '') form.tipo_cambio.value = v; });
+      }
+    },
     onGuardar: async d => {
-      const precio = num(d.precio);
+      const precio = num(d.precio), fx = usd ? num(d.tipo_cambio) : 1;
       if (!(precio >= 0)) { toast('Escribe un precio válido', true); return false; }
-      const { error } = await sb.from('cotizaciones').upsert({ user_id: state.user.id, empresa: p.clave, precio, actualizado: new Date().toISOString() }, { onConflict: 'user_id,empresa' });
+      if (!(fx > 0)) { toast('Falta el tipo de cambio (€ por 1 $)', true); return false; }
+      const { error } = await sb.from('cotizaciones').upsert({ user_id: state.user.id, empresa: p.clave, precio: Math.round(precio * fx * 10000) / 10000,
+        moneda: usd ? 'USD' : 'EUR', precio_moneda: precio, actualizado: new Date().toISOString() }, { onConflict: 'user_id,empresa' });
       if (fallo(error)) return false;
       toast('Precio actualizado');
     },
@@ -1302,8 +1391,9 @@ document.addEventListener('click', async e => {
 document.addEventListener('input', e => {
   if (e.target.classList.contains('simular')) {
     const p = posicionesAbiertas()[Number(e.target.dataset.pos)];
-    const precio = num(e.target.value), out = $(`#sim-${e.target.dataset.pos}`);
+    const out = $(`#sim-${e.target.dataset.pos}`);
     if (!p || !out) return;
+    const precio = num(e.target.value) * (p.moneda && p.moneda !== 'EUR' ? p.fxActual : 1);   // a euros
     if (!(precio >= 0)) { out.textContent = 'Escribe un precio para ver cuánto valdría tu posición.'; return; }
     const r = simularPrecio(p, precio);
     out.innerHTML = `Tu posición valdría <b>${eur(r.valor)}</b> (${conSigno(r.variacion, pct1)} sobre tu precio medio):

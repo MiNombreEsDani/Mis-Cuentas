@@ -96,7 +96,7 @@ Deno.serve(async (req) => {
     if (!pr) { errores.push(`${p.ticker} (${p.empresa}): Finnhub no lo encuentra. ¿Es un ticker de EE. UU.?`); continue; }
     const eur = Math.round(pr.usd * usdEur * 10000) / 10000;
     const { error } = await admin.from('cotizaciones').upsert(
-      { user_id: p.user_id, empresa: p.empresa, precio: eur, actualizado: new Date(pr.t * 1000).toISOString() },
+      { user_id: p.user_id, empresa: p.empresa, precio: eur, moneda: 'USD', precio_moneda: pr.usd, actualizado: new Date(pr.t * 1000).toISOString() },
       { onConflict: 'user_id,empresa' },
     );
     if (error) errores.push(`${p.ticker}: ${error.message}`);
